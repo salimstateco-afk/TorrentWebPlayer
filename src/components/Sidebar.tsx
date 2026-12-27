@@ -81,14 +81,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const content = (
     <div className="flex flex-col h-full bg-[#0F131C] border-r border-white/[0.08] w-[248px] shrink-0">
-      <div className="px-5 py-5 border-b border-white/[0.08] flex items-center justify-between">
-        <div>
-          <span className="font-display text-lg font-semibold tracking-tight text-slate-100 whitespace-nowrap block">
-            TorrentWebPlayer
-          </span>
-          <span className="text-xs text-slate-400 block mt-0.5">
-            MIT / Apache-2.0 · Rust Core
-          </span>
+      <div className="px-5 py-5 border-b border-white/[0.08] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-3 min-w-0">
+          <img
+            src="/icon.svg"
+            alt="TorrentWebPlayer Icon"
+            className="w-9 h-9 rounded-lg shrink-0 shadow-md shadow-amber-500/10"
+          />
+          <div className="min-w-0">
+            <span className="font-display text-base font-semibold tracking-tight text-slate-100 whitespace-nowrap block">
+              TorrentWebPlayer
+            </span>
+            <span className="text-[11px] text-slate-400 block mt-0.5 truncate">
+              MIT / Apache-2.0 · Rust Core
+            </span>
+          </div>
         </div>
         <button
           type="button"
@@ -161,8 +168,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <p className="text-xs text-slate-400 mt-1 truncate">{modeLabel}</p>
         </button>
 
-        <div className="text-[11px] text-slate-500 leading-relaxed px-1">
-          No accounts · Zero telemetry · Direct P2P without media relay servers
+        <div className="text-[11px] text-slate-500 leading-relaxed px-1 space-y-1">
+          <p>No accounts · Zero telemetry · Direct P2P without media relay servers</p>
+          <p className="text-slate-400 font-medium">
+            Developed by <span className="text-amber-400">Slimani Salim</span>
+          </p>
         </div>
       </div>
     </div>

@@ -103,9 +103,14 @@ export const RustEngineView: React.FC = () => {
             Open-source Rust crate (MIT OR Apache-2.0) compiling to WebAssembly for zero-install browsers and native binaries for Windows, macOS, Linux, Android, and iOS.
           </p>
         </div>
-        <span className="text-xs font-mono text-amber-400">
-          License: MIT OR Apache-2.0
-        </span>
+        <div className="text-right space-y-0.5">
+          <span className="text-xs font-mono text-amber-400 block">
+            License: MIT OR Apache-2.0
+          </span>
+          <span className="text-xs text-slate-400 block">
+            Developed by <span className="text-slate-200 font-medium">Slimani Salim</span>
+          </span>
+        </div>
       </div>
 
       {/* Supported Systems Grid */}
