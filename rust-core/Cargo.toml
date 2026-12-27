@@ -1,0 +1,35 @@
+[package]
+name = "torrent-web-player"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Cross-platform BitTorrent instant media streaming engine for WebAssembly, Windows, macOS, Linux, Android, and iOS."
+repository = "https://github.com/torrentwebplayer/torrentwebplayer"
+keywords = ["bittorrent", "streaming", "wasm", "media-player", "wireguard"]
+categories = ["multimedia::video", "multimedia::audio", "network-programming", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+hex = "0.4"
+thiserror = "2.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["console", "MediaSource", "SourceBuffer"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1.40", features = ["full"] }
+tokio-socks = "0.5"
+boringtun = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

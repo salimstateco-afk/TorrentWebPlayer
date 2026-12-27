@@ -1,0 +1,6 @@
+{
+  "name": "TorrentWebPlayer",
+  "description": "Free, open-source BitTorrent streaming player powered by a Rust core for Web, Windows, macOS, Linux, Android, and iOS. Stream movies, series, music, podcasts, and audiobooks directly with instant random-access seeking, subtitles, multi-audio decoding, and WireGuard/SOCKS5 privacy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
