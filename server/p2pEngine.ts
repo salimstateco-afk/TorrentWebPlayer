@@ -11,11 +11,12 @@ import { detectPreviewKind } from './bencode.ts';
 import type { FilePreviewKind, PieceState } from '../src/types/torrent.ts';
 
 const BLOCK_SIZE = 16 * 1024;
-const MAX_CONCURRENT_PEERS = 110;
-const MAX_CACHED_PIECES = 128;
-const LOOKAHEAD_PIECES = 10;
-const INITIAL_INFLIGHT_PER_PEER = 10;
-const MAX_INFLIGHT_PER_PEER = 48;
+const MAX_CONCURRENT_PEERS = 160;
+const MAX_CACHED_PIECES = 256;
+const LOOKAHEAD_PIECES = 20;
+const INITIAL_INFLIGHT_PER_PEER = 16;
+const MAX_INFLIGHT_PER_PEER = 64;
+const PARALLEL_LOOKAHEAD_COUNT = 5;
 
 export interface P2PFileEntry {
   index: number;
@@ -175,6 +176,7 @@ class P2PTorrentSession {
   private inFlightPieces = new Map<number, Promise<Buffer>>();
   private prioritySet = new Set<number>();
   private discoveredPeers = new Set<string>();
+  private deadPeerCooldown = new Map<string, number>();
   private pendingPeerQueue: Array<{ host: string; port: number }> = [];
   private peers = new Map<string, PeerConnection>();
   private peerId: Buffer;
@@ -186,8 +188,15 @@ class P2PTorrentSession {
   private lastUploadBps = 0;
   private speedTimer: ReturnType<typeof setInterval>;
   private metadataWaiters: Array<() => void> = [];
+  private swarmWakeListeners = new Set<() => void>();
   private dhtRef: DHT | null = null;
   private lastReplenishAt = 0;
+
+  private notifySwarmWake(): void {
+    for (const fn of this.swarmWakeListeners) {
+      fn();
+    }
+  }
 
   private torrentUrl?: string;
 
@@ -241,21 +250,33 @@ class P2PTorrentSession {
     if (this.destroyed) return;
     const now = Date.now();
     let dropped = 0;
+    let unchokedCount = 0;
+    for (const p of this.peers.values()) {
+      if (p.unchoked) unchokedCount++;
+    }
 
-    if (this.pendingPeerQueue.length > 0) {
+    if (this.pendingPeerQueue.length > 0 || (unchokedCount === 0 && this.peers.size > 0)) {
       for (const [addr, p] of this.peers.entries()) {
-        if (dropped >= 10) break;
-        const staleChoked = !p.unchoked && now - p.connectedAt > 5500;
-        const deadNonSeeder = p.completedBlocks === 0 && p.failCount >= 6 && now - p.lastActivityAt > 6000;
+        if (dropped >= 16) break;
+        const staleChoked = !p.unchoked && now - p.connectedAt > 9000;
+        const deadNonSeeder = p.completedBlocks === 0 && p.failCount >= 6 && now - p.lastActivityAt > 8000;
         if (staleChoked || deadNonSeeder) {
           this.peers.delete(addr);
+          if (p.completedBlocks === 0) {
+            this.deadPeerCooldown.set(addr, now + 45_000);
+          }
           if (!p.socket.destroyed) p.socket.destroy();
           if (!p.wire.destroyed) p.wire.destroy();
           dropped++;
         }
       }
       if (dropped > 0) this.pumpPeerQueue();
-    } else if (this.peers.size < 16 && now - this.lastReplenishAt > 6_000) {
+    }
+
+    if (
+      (this.peers.size < 16 || (unchokedCount === 0 && this.pendingPeerQueue.length === 0)) &&
+      now - this.lastReplenishAt > 6_000
+    ) {
       this.lastReplenishAt = now;
       this.replenishSwarm();
     }
@@ -263,9 +284,17 @@ class P2PTorrentSession {
 
   private replenishSwarm(): void {
     if (this.destroyed) return;
-    // Allow re-trying previously discovered addresses that are no longer connected
-    const activeAddrs = new Set(this.peers.keys());
-    this.discoveredPeers = activeAddrs;
+    const now = Date.now();
+    // Prune expired cooldowns and keep only active + cooling addresses blocked
+    const nextDiscovered = new Set<string>(this.peers.keys());
+    for (const [addr, until] of this.deadPeerCooldown.entries()) {
+      if (until <= now) {
+        this.deadPeerCooldown.delete(addr);
+      } else {
+        nextDiscovered.add(addr);
+      }
+    }
+    this.discoveredPeers = nextDiscovered;
     if (this.dhtRef) {
       try {
         this.dhtRef.lookup(this.infoHash);
@@ -321,22 +350,25 @@ class P2PTorrentSession {
     if (this.torrentUrl && this.isSafeWebSeedUrl(this.torrentUrl)) {
       candidates.push(this.torrentUrl);
     }
-    candidates.push(`https://itorrents.org/torrent/${this.infoHash.toUpperCase()}.torrent`);
+    const upperHash = this.infoHash.toUpperCase();
+    candidates.push(`https://itorrents.org/torrent/${upperHash}.torrent`);
+    candidates.push(`https://btcache.me/torrent/${upperHash}`);
+    candidates.push(`https://torrage.info/torrent.php?h=${upperHash}`);
 
-    for (const url of candidates) {
-      if (this.metadataReady || this.destroyed) return;
+    const tryMirror = async (url: string): Promise<boolean> => {
+      if (this.metadataReady || this.destroyed) return false;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3200);
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 3500);
         const resp = await fetch(url, {
           headers: { 'User-Agent': 'Mozilla/5.0 TorrentWebPlayer/1.0' },
           signal: controller.signal,
         });
         clearTimeout(timer);
-        if (!resp.ok) continue;
+        if (!resp.ok || this.metadataReady || this.destroyed) return false;
 
         const buf = Buffer.from(await resp.arrayBuffer());
-        if (buf.length < 32 || buf[0] !== 0x64) continue; // Must start with bencode 'd'
+        if (buf.length < 32 || buf[0] !== 0x64) return false;
 
         const decoded = bencode.decode(buf) as {
           announce?: Uint8Array;
@@ -344,7 +376,7 @@ class P2PTorrentSession {
           'url-list'?: Uint8Array | Uint8Array[];
           info?: Record<string, unknown>;
         };
-        if (!decoded?.info) continue;
+        if (!decoded?.info || this.metadataReady || this.destroyed) return false;
 
         if (decoded['url-list'] instanceof Uint8Array) {
           const ws = Buffer.from(decoded['url-list']).toString('utf8');
@@ -371,17 +403,23 @@ class P2PTorrentSession {
         }
 
         this.applyMetadata(bencode.encode(decoded.info));
-        return;
+        return true;
       } catch {
-        // Ignore unreachable metadata cache and continue with ut_metadata
+        clearTimeout(timer);
+        return false;
       }
-    }
+    };
+
+    // Race all metadata mirrors in parallel so the fastest mirror wins immediately
+    await Promise.allSettled(candidates.map((u) => tryMirror(u)));
   }
 
   public addDiscoveredPeer(host: string, port: number): void {
     if (this.destroyed) return;
     const addr = `${host}:${port}`;
     if (this.discoveredPeers.has(addr)) return;
+    const cooldownUntil = this.deadPeerCooldown.get(addr);
+    if (cooldownUntil && cooldownUntil > Date.now()) return;
     this.discoveredPeers.add(addr);
 
     if (this.peers.size < MAX_CONCURRENT_PEERS) {
@@ -408,7 +446,7 @@ class P2PTorrentSession {
 
     const socket = net.createConnection({ host, port });
     socket.setNoDelay(true);
-    socket.setTimeout(2500);
+    socket.setTimeout(4500);
 
     const now = Date.now();
     const wire = new Wire();
@@ -433,6 +471,9 @@ class P2PTorrentSession {
     const cleanup = () => {
       if (!this.peers.has(addr)) return;
       this.peers.delete(addr);
+      if (conn.completedBlocks === 0 && !conn.unchoked) {
+        this.deadPeerCooldown.set(addr, Date.now() + 60_000);
+      }
       if (!socket.destroyed) socket.destroy();
       if (!wire.destroyed) wire.destroy();
       this.pumpPeerQueue();
@@ -456,6 +497,15 @@ class P2PTorrentSession {
       this.statusMessage = this.metadataReady
         ? 'Connected to peers — streaming pieces on demand'
         : 'Connected to peers — fetching torrent metadata...';
+      this.notifySwarmWake();
+    });
+
+    wire.on('bitfield', () => {
+      if (conn.unchoked) this.notifySwarmWake();
+    });
+
+    wire.on('have', () => {
+      if (conn.unchoked) this.notifySwarmWake();
     });
 
     wire.on('choke', () => {
@@ -574,16 +624,26 @@ class P2PTorrentSession {
       this.metadataWaiters = [];
       for (const resolve of waiters) resolve();
 
-      // Pre-warm primary playable media's starting piece immediately
+      // Pre-warm primary media's opening pieces AND EOF moov-atom piece simultaneously
       const primaryMedia =
         entries.find((f) => /\.(mp4|m4v|webm|mp3|m4a|ogg|wav|flac)$/i.test(f.path)) ??
         entries.find((f) => f.isPlayable) ??
         entries[0];
       if (primaryMedia && primaryMedia.sizeBytes > 0) {
         const startPiece = Math.floor(primaryMedia.offset / this.pieceLength);
+        const endPiece = Math.min(
+          this.pieceCount - 1,
+          Math.floor((primaryMedia.offset + primaryMedia.sizeBytes - 1) / this.pieceLength),
+        );
         this.seekCursorPiece = startPiece;
-        if (!this.verifiedCache.has(startPiece) && !this.inFlightPieces.has(startPiece)) {
-          void this.fetchPiece(startPiece, true).catch(() => undefined);
+        const prewarmTargets = [startPiece, endPiece].filter(
+          (p, i, arr) => p >= 0 && p < this.pieceCount && arr.indexOf(p) === i,
+        );
+        for (const p of prewarmTargets) {
+          this.prioritySet.add(p);
+          if (!this.verifiedCache.has(p) && !this.inFlightPieces.has(p)) {
+            void this.fetchPiece(p, false).catch(() => undefined);
+          }
         }
       }
     } catch {
@@ -762,12 +822,18 @@ class P2PTorrentSession {
   }
 
   private getPeerPipelineLimit(p: PeerConnection): number {
-    if (p.completedBlocks >= 48 && p.failCount === 0) return MAX_INFLIGHT_PER_PEER;
-    if (p.completedBlocks >= 12) return 24;
+    if (p.completedBlocks >= 32 && p.failCount === 0) return MAX_INFLIGHT_PER_PEER;
+    if (p.completedBlocks >= 8) return 32;
     return INITIAL_INFLIGHT_PER_PEER;
   }
 
   private scheduleLookahead(completedPiece: number): void {
+    let unchokedCount = 0;
+    for (const p of this.peers.values()) {
+      if (p.unchoked && !p.wire.destroyed) unchokedCount++;
+    }
+    const maxParallel =
+      unchokedCount >= 3 ? PARALLEL_LOOKAHEAD_COUNT : unchokedCount === 2 ? 2 : 1;
     const windowStart = Math.max(this.seekCursorPiece + 1, completedPiece + 1);
     const windowEnd = Math.min(this.pieceCount - 1, this.seekCursorPiece + LOOKAHEAD_PIECES);
     let launchedOrActive = 0;
@@ -776,12 +842,12 @@ class P2PTorrentSession {
       if (this.verifiedCache.has(idx)) continue;
       if (this.inFlightPieces.has(idx)) {
         launchedOrActive++;
-        if (launchedOrActive >= 2) break;
+        if (launchedOrActive >= maxParallel) break;
         continue;
       }
       void this.fetchPiece(idx, false).catch(() => undefined);
       launchedOrActive++;
-      if (launchedOrActive >= 2) break;
+      if (launchedOrActive >= maxParallel) break;
     }
   }
 
@@ -833,6 +899,9 @@ class P2PTorrentSession {
         continue;
       }
 
+      const rankNow = Date.now();
+      const peerRate = (p: PeerConnection) =>
+        p.completedBlocks / Math.max(0.5, (rankNow - p.connectedAt) / 1000);
       const candidates = Array.from(this.peers.values())
         .filter(
           (p) =>
@@ -843,12 +912,15 @@ class P2PTorrentSession {
         )
         .sort(
           (a, b) =>
-            b.completedBlocks - a.completedBlocks ||
+            peerRate(b) - peerRate(a) ||
             a.failCount - b.failCount ||
             a.inFlightBlocks - b.inFlightBlocks,
         );
 
       if (candidates.length === 0) {
+        if (Date.now() - startedAt > 4000) {
+          this.statusMessage = 'Waiting for unchoked seeders — searching DHT & trackers...';
+        }
         if (Date.now() - startedAt > 2500 && Date.now() - this.lastReplenishAt > 6_000) {
           this.lastReplenishAt = Date.now();
           this.replenishSwarm();
@@ -862,13 +934,24 @@ class P2PTorrentSession {
             return wsBuf;
           }
         }
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            this.swarmWakeListeners.delete(finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, 50);
+          this.swarmWakeListeners.add(finish);
+        });
         continue;
       }
 
       const now = Date.now();
-      const endgame = missingCount <= 28;
-      const hedgeWaitMs = endgame ? 550 : 1000;
+      const endgame = missingCount <= 32;
+      const hedgeWaitMs = endgame ? 260 : 550;
       let peerCursor = 0;
 
       for (let blockIdx = 0; blockIdx < numBlocks; blockIdx++) {
@@ -904,7 +987,7 @@ class P2PTorrentSession {
           chosenPeer.failCount = Math.min(8, chosenPeer.failCount + 1);
           inFlightSince.delete(blockIdx);
           wakeDispatch();
-        }, 4500);
+        }, 3000);
 
         chosenPeer.wire.request(pieceIndex, offset, len, (err, block) => {
           if (settled) return;
@@ -930,13 +1013,20 @@ class P2PTorrentSession {
       }
 
       await new Promise<void>((resolve) => {
-        wakeResolve = resolve;
-        setTimeout(() => {
-          if (wakeResolve === resolve) {
+        let done = false;
+        const listener = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          this.swarmWakeListeners.delete(listener);
+          if (wakeResolve === listener) {
             wakeResolve = null;
-            resolve();
           }
-        }, 25);
+          resolve();
+        };
+        const timer = setTimeout(listener, 10);
+        wakeResolve = listener;
+        this.swarmWakeListeners.add(listener);
       });
     }
 
@@ -944,7 +1034,7 @@ class P2PTorrentSession {
       const wsBuf = await this.fetchPieceFromWebSeeds(pieceIndex, pieceLen);
       if (wsBuf) {
         this.cacheVerifiedPiece(pieceIndex, wsBuf);
-        if (withLookahead) this.scheduleLookahead(pieceIndex);
+        this.scheduleLookahead(pieceIndex);
         return wsBuf;
       }
     }

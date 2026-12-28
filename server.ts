@@ -1,4 +1,5 @@
 import express from 'express';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -277,7 +278,7 @@ async function createApp() {
   app.get('/api/p2p/status/:infoHash', (req, res) => {
     const session = p2pEngine.getSession(req.params.infoHash);
     if (!session) {
-      res.status(404).json({ error: 'P2P session not active' });
+      res.status(404).json({ error: 'P2P session not active', code: 'SESSION_MISSING' });
       return;
     }
     const snapshot = session.getSnapshot();
@@ -298,9 +299,20 @@ async function createApp() {
 
   app.get('/api/p2p/stream/:infoHash/:fileIndex', async (req, res) => {
     const session = p2pEngine.getSession(req.params.infoHash);
-    if (!session || !session.metadataReady) {
-      res.status(404).json({ error: 'Torrent metadata is not ready yet' });
+    if (!session) {
+      res.status(404).json({ error: 'P2P session not active', code: 'SESSION_MISSING' });
       return;
+    }
+    if (!session.metadataReady) {
+      await session.waitForMetadata(12_000);
+      if (res.writableEnded || res.destroyed) return;
+      if (!session.metadataReady) {
+        res.status(504).json({
+          error: 'Torrent metadata timed out waiting for peers',
+          code: 'METADATA_TIMEOUT',
+        });
+        return;
+      }
     }
 
     const fileIdx = Number(req.params.fileIndex);
@@ -314,6 +326,8 @@ async function createApp() {
     const range = req.headers.range;
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Cache-Control', 'private, max-age=120');
+    res.setHeader('X-Accel-Buffering', 'no');
 
     if (req.query.download === '1') {
       const fileName = path.basename(file.path) || 'torrent-file';
@@ -326,9 +340,12 @@ async function createApp() {
     if (range) {
       const [sRaw, eRaw] = range.replace(/bytes=/, '').split('-');
       start = sRaw ? parseInt(sRaw, 10) : 0;
+      const isUnboundedInternal = req.query.full === '1';
       end = eRaw
         ? Math.min(parseInt(eRaw, 10), total - 1)
-        : Math.min(start + 3_145_728 - 1, total - 1);
+        : isUnboundedInternal
+          ? total - 1
+          : Math.min(start + 8_388_608 - 1, total - 1);
       if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
         res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return;
@@ -343,24 +360,45 @@ async function createApp() {
 
     try {
       const stream = session.createByteStream(fileIdx, start, end);
-      req.on('close', () => {
-        stream.destroy();
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          stream.destroy();
+        }
       });
-      stream.on('error', () => {
-        if (!res.headersSent) res.status(504).end();
-        else res.end();
+      stream.on('error', (err) => {
+        if (!res.headersSent) {
+          res.status(504).json({
+            error: err instanceof Error ? err.message : 'Swarm piece timeout',
+            code: 'PIECE_TIMEOUT',
+          });
+        } else {
+          res.destroy();
+        }
       });
+      res.flushHeaders();
       stream.pipe(res);
     } catch {
-      res.status(500).end();
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
     }
   });
 
   app.get('/api/p2p/read/:infoHash/:fileIndex', async (req, res) => {
     const session = p2pEngine.getSession(req.params.infoHash);
-    if (!session || !session.metadataReady) {
-      res.status(404).json({ error: 'Torrent metadata is not ready yet' });
+    if (!session) {
+      res.status(404).json({ error: 'P2P session not active', code: 'SESSION_MISSING' });
       return;
+    }
+    if (!session.metadataReady) {
+      await session.waitForMetadata(12_000);
+      if (res.writableEnded || res.destroyed) return;
+      if (!session.metadataReady) {
+        res.status(504).json({
+          error: 'Torrent metadata timed out waiting for peers',
+          code: 'METADATA_TIMEOUT',
+        });
+        return;
+      }
     }
 
     const fileIdx = Number(req.params.fileIndex);
@@ -411,6 +449,215 @@ async function createApp() {
     const ratio = typeof req.body?.ratio === 'number' ? req.body.ratio : 0;
     session.seekToRatio(ratio);
     res.json({ snapshot: session.getSnapshot() });
+  });
+
+  app.get('/api/p2p/audio-tracks/:infoHash/:fileIndex', async (req, res) => {
+    const session = p2pEngine.getSession(req.params.infoHash);
+    if (!session) {
+      res.status(404).json({ error: 'P2P session not active', code: 'SESSION_MISSING' });
+      return;
+    }
+    if (!session.metadataReady) {
+      await session.waitForMetadata(12_000);
+      if (res.writableEnded || res.destroyed) return;
+      if (!session.metadataReady) {
+        res.status(504).json({ error: 'Torrent metadata timed out waiting for peers', code: 'METADATA_TIMEOUT' });
+        return;
+      }
+    }
+
+    const fileIdx = Number(req.params.fileIndex);
+    const file = Number.isInteger(fileIdx) && fileIdx >= 0 ? session.files[fileIdx] : undefined;
+    if (!file) {
+      res.status(404).json({ error: 'File index not found' });
+      return;
+    }
+
+    const sourceUrl = `http://127.0.0.1:${PORT}/api/p2p/stream/${session.infoHash}/${fileIdx}?full=1`;
+    const args = [
+      '-v', 'error',
+      '-probesize', '3000000',
+      '-analyzeduration', '3000000',
+      '-rw_timeout', '8000000',
+      '-select_streams', 'a',
+      '-show_entries', 'stream=index,codec_name,channels:stream_tags=language,title',
+      '-of', 'json',
+      sourceUrl,
+    ];
+
+    const proc = spawn('ffprobe', args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    let stdout = '';
+    const killTimer = setTimeout(() => {
+      if (!proc.killed) proc.kill('SIGKILL');
+    }, 9000);
+
+    res.on('close', () => {
+      clearTimeout(killTimer);
+      if (!proc.killed) proc.kill('SIGKILL');
+    });
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if (stdout.length < 131_072) stdout += chunk.toString('utf8');
+    });
+
+    proc.on('error', () => {
+      clearTimeout(killTimer);
+      if (!res.headersSent) res.json({ tracks: [] });
+    });
+
+    proc.on('close', () => {
+      clearTimeout(killTimer);
+      if (res.headersSent) return;
+      try {
+        const parsed = JSON.parse(stdout) as {
+          streams?: Array<{
+            index?: number;
+            codec_name?: string;
+            channels?: number;
+            tags?: { language?: string; title?: string };
+          }>;
+        };
+        const tracks = (parsed.streams ?? []).map((s, audioIdx) => ({
+          index: audioIdx,
+          codec: s.codec_name || 'audio',
+          channels: s.channels || 2,
+          language: (s.tags?.language || 'und').toLowerCase(),
+          title: s.tags?.title || '',
+        }));
+        res.json({ tracks });
+      } catch {
+        res.json({ tracks: [] });
+      }
+    });
+  });
+
+  app.get('/api/p2p/audio/:infoHash/:fileIndex', async (req, res) => {
+    const session = p2pEngine.getSession(req.params.infoHash);
+    if (!session) {
+      res.status(404).json({ error: 'P2P session not active', code: 'SESSION_MISSING' });
+      return;
+    }
+    if (!session.metadataReady) {
+      await session.waitForMetadata(12_000);
+      if (res.writableEnded || res.destroyed) return;
+      if (!session.metadataReady) {
+        res.status(504).json({ error: 'Torrent metadata timed out waiting for peers', code: 'METADATA_TIMEOUT' });
+        return;
+      }
+    }
+
+    const fileIdx = Number(req.params.fileIndex);
+    const file = Number.isInteger(fileIdx) && fileIdx >= 0 ? session.files[fileIdx] : undefined;
+    if (!file) {
+      res.status(404).json({ error: 'File index not found' });
+      return;
+    }
+
+    const rawStart = Number(req.query.t);
+    const startSec = Number.isFinite(rawStart) && rawStart > 0 ? Math.min(86_400, rawStart) : 0;
+    const rawTrack = Number(req.query.a);
+    const audioTrackIdx = Number.isInteger(rawTrack) && rawTrack >= 0 && rawTrack <= 32 ? rawTrack : 0;
+    const sourceUrl = `http://127.0.0.1:${PORT}/api/p2p/stream/${session.infoHash}/${fileIdx}?full=1`;
+
+    const baseName = path.basename(file.path, path.extname(file.path)) || 'dubbing-audio';
+    const isDownload = req.query.download === '1';
+
+    let closed = false;
+    let activeProc: ReturnType<typeof spawn> | null = null;
+    res.on('close', () => {
+      closed = true;
+      if (activeProc && !activeProc.killed) {
+        activeProc.kill('SIGKILL');
+      }
+    });
+
+    const runTranscode = (trackIdx: number, allowFallbackToZero: boolean) => {
+      const args = [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-rw_timeout', '20000000',
+        ...(startSec > 0.2 ? ['-ss', startSec.toFixed(2)] : []),
+        '-probesize', '5000000',
+        '-analyzeduration', '5000000',
+        '-i', sourceUrl,
+        '-map', `0:a:${trackIdx}`,
+        '-vn',
+        '-sn',
+        '-dn',
+        '-c:a', 'libmp3lame',
+        '-b:a', '128k',
+        '-ac', '2',
+        '-ar', '44100',
+        '-write_xing', '0',
+        '-id3v2_version', '0',
+        '-flush_packets', '1',
+        '-f', 'mp3',
+        'pipe:1',
+      ];
+
+      const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      activeProc = proc;
+      let sentBytes = false;
+      let stderrBuf = '';
+
+      proc.stderr.on('data', (chunk: Buffer) => {
+        if (stderrBuf.length < 2048) stderrBuf += chunk.toString('utf8');
+      });
+
+      proc.stdout.on('data', (chunk: Buffer) => {
+        if (closed || chunk.length === 0) return;
+        if (!sentBytes) {
+          sentBytes = true;
+          res.setHeader('Content-Type', 'audio/mpeg');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Accept-Ranges', 'none');
+          res.setHeader('X-Accel-Buffering', 'no');
+          if (isDownload) {
+            res.setHeader('Content-Disposition', `attachment; filename="${baseName}.mp3"`);
+          }
+          res.flushHeaders();
+        }
+        if (!res.writableEnded && !res.destroyed) {
+          if (!res.write(chunk)) {
+            proc.stdout.pause();
+            res.once('drain', () => {
+              if (!closed && proc.stdout && !proc.killed) proc.stdout.resume();
+            });
+          }
+        }
+      });
+
+      proc.on('error', () => {
+        if (closed) return;
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Audio transcoder unavailable' });
+        } else {
+          res.destroy();
+        }
+      });
+
+      proc.on('close', () => {
+        if (closed) return;
+        if (sentBytes) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (allowFallbackToZero && trackIdx > 0) {
+          runTranscode(0, false);
+          return;
+        }
+        if (!res.headersSent) {
+          const msg = stderrBuf.includes('matches no streams')
+            ? 'No playable audio stream found inside this file.'
+            : 'Unable to extract audio stream from this torrent.';
+          res.status(422).json({ error: msg, code: 'NO_AUDIO_STREAM' });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+    };
+
+    runTranscode(audioTrackIdx, audioTrackIdx > 0);
   });
 
   app.delete('/api/p2p/:infoHash', (req, res) => {
@@ -548,6 +795,172 @@ async function createApp() {
       res.send(decoded);
     } catch {
       res.status(502).json({ error: 'Unable to download or decode subtitle' });
+    }
+  });
+
+  // --- REAL ALTERNATE-LANGUAGE AUDIO & DUBBING SEARCH ---
+  app.get('/api/dubbing/search', async (req, res) => {
+    const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const lang = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase() : 'all';
+
+    if (!rawQ) {
+      res.json({ tracks: [] });
+      return;
+    }
+
+    const cleanQuery = rawQ
+      .replace(/\(?\b(19|20)\d{2}\b\)?/g, ' ')
+      .replace(/\b(2160p|1080p|720p|480p|4k|uhd|bluray|bdrip|brrip|web-?dl|webrip|hdtv|x264|x265|hevc|h\.?264|h\.?265|aac|ac3|dts|10bit|yts|mx|rarbg|eztv|multi|dubbed)\b/gi, ' ')
+      .replace(/[._-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cleanQuery.length < 2) {
+      res.json({ tracks: [] });
+      return;
+    }
+
+    const langMeta: Record<string, { label: string; keyword: string; regex: RegExp }> = {
+      ara: { label: 'Arabic', keyword: 'arabic', regex: /\b(ara|arab|arabic|ar|مدبلج)\b/i },
+      eng: { label: 'English', keyword: 'english', regex: /\b(eng|english|en)\b/i },
+      fre: { label: 'French', keyword: 'french', regex: /\b(fre|fra|french|vf|vff|vfq|truefrench|fr)\b/i },
+      spa: { label: 'Spanish', keyword: 'spanish', regex: /\b(spa|spanish|latino|castellano|es)\b/i },
+      ger: { label: 'German', keyword: 'german', regex: /\b(ger|deu|german|deutsch|de)\b/i },
+      ita: { label: 'Italian', keyword: 'italian', regex: /\b(ita|italian|italiano|it)\b/i },
+      tur: { label: 'Turkish', keyword: 'turkish', regex: /\b(tur|turkish|turkce|tr)\b/i },
+      rus: { label: 'Russian', keyword: 'russian', regex: /\b(rus|russian|ru|dub)\b/i },
+      por: { label: 'Portuguese', keyword: 'portuguese', regex: /\b(por|portuguese|dublado|pt-?br|pt)\b/i },
+      hin: { label: 'Hindi', keyword: 'hindi', regex: /\b(hin|hindi|dual\s*audio)\b/i },
+      jpn: { label: 'Japanese', keyword: 'japanese', regex: /\b(jpn|japanese|jap|jp)\b/i },
+      kor: { label: 'Korean', keyword: 'korean', regex: /\b(kor|korean|ko)\b/i },
+    };
+
+    const detectLangFromText = (text: string): { code: string; label: string } => {
+      for (const [code, info] of Object.entries(langMeta)) {
+        if (info.regex.test(text)) return { code, label: info.label };
+      }
+      if (/\b(multi|dual\s*audio)\b/i.test(text)) return { code: 'multi', label: 'Multi-Audio' };
+      if (lang !== 'all' && langMeta[lang]) return { code: lang, label: langMeta[lang].label };
+      return { code: 'und', label: 'Audio' };
+    };
+
+    const selectedMeta = lang !== 'all' ? langMeta[lang] : undefined;
+    const torrentQuery = selectedMeta
+      ? `${cleanQuery} ${selectedMeta.keyword}`
+      : `${cleanQuery} audio`;
+
+    interface DubbingSearchResult {
+      id: string;
+      title: string;
+      kind: 'torrent' | 'archive';
+      langCode: string;
+      languageName: string;
+      sourceLabel: string;
+      sizeBytes: number;
+      seeders: number;
+      infoHash?: string;
+      magnetUri?: string;
+      torrentDownloadUrl?: string;
+      archiveIdentifier?: string;
+    }
+
+    try {
+      const archiveTask = (async (): Promise<DubbingSearchResult[]> => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4200);
+        try {
+          const safeQ = cleanQuery.replace(/[^\p{L}\p{N}\s]/gu, ' ').trim();
+          const langClause = selectedMeta ? ` AND (${selectedMeta.keyword} OR language:${selectedMeta.keyword})` : '';
+          const archQ = `title:(${safeQ}) AND mediatype:audio${langClause}`;
+          const url = new URL('https://archive.org/advancedsearch.php');
+          url.searchParams.set('q', archQ);
+          url.searchParams.set('fl[]', 'identifier,title,language,item_size');
+          url.searchParams.set('rows', '8');
+          url.searchParams.set('output', 'json');
+          const resp = await fetch(url, {
+            headers: { 'User-Agent': 'Mozilla/5.0 TorrentWebPlayer/1.0' },
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          if (!resp.ok) return [];
+          const json = (await resp.json()) as {
+            response?: {
+              docs?: Array<{
+                identifier?: string;
+                title?: string;
+                language?: string | string[];
+                item_size?: number;
+              }>;
+            };
+          };
+          return (json.response?.docs ?? [])
+            .filter((d) => Boolean(d.identifier && d.title))
+            .map((d) => {
+              const langStr = Array.isArray(d.language) ? d.language.join(' ') : d.language ?? '';
+              const detected = detectLangFromText(`${d.title} ${langStr}`);
+              return {
+                id: `arch-dub-${d.identifier}`,
+                title: String(d.title),
+                kind: 'archive' as const,
+                langCode: detected.code,
+                languageName: detected.label,
+                sourceLabel: 'Internet Archive',
+                sizeBytes: Number(d.item_size) || 0,
+                seeders: 0,
+                archiveIdentifier: String(d.identifier),
+              };
+            });
+        } catch {
+          clearTimeout(timer);
+          return [];
+        }
+      })();
+
+      const [csvResults, solidResults, archResults] = await Promise.all([
+        searchTorrentsCsv(torrentQuery, 'all').catch(() => [] as MediaRelease[]),
+        searchSolidTorrents(torrentQuery, 'all').catch(() => [] as MediaRelease[]),
+        archiveTask,
+      ]);
+
+      const seenHashes = new Set<string>();
+      const junkRegex =
+        /\b(ebook|epub|pdf|cbr|cbz|manga|comic|magazine|audiobook\s*pdf|iso|exe|apk|dmg|crack|keygen|patch|srt|subtitles?)\b|\bsub\s*(arabic|ara|eng|fre|fra|spa|ger|ita|tur|rus|por)\b|\b(arabic|french|spanish|english)\s*sub(s|title|titles)?\b/i;
+      const torrentTracks: DubbingSearchResult[] = [];
+      for (const item of [...csvResults, ...solidResults]) {
+        const hash = (item.infoHash || '').toLowerCase();
+        if (!hash || seenHashes.has(hash) || !item.magnetUri) continue;
+        if (junkRegex.test(item.title)) continue;
+        seenHashes.add(hash);
+        const detected = detectLangFromText(`${item.title} ${item.description ?? ''}`);
+        torrentTracks.push({
+          id: `p2p-dub-${hash}`,
+          title: item.title,
+          kind: 'torrent',
+          langCode: detected.code,
+          languageName: detected.label,
+          sourceLabel: item.sourceLabel || 'P2P Swarm',
+          sizeBytes: item.sizeBytes || 0,
+          seeders: item.seeders || 0,
+          infoHash: hash,
+          magnetUri: item.magnetUri,
+          torrentDownloadUrl: item.torrentDownloadUrl,
+        });
+      }
+
+      torrentTracks.sort((a, b) => {
+        const aLive = a.seeders > 0 ? 1 : 0;
+        const bLive = b.seeders > 0 ? 1 : 0;
+        if (aLive !== bLive) return bLive - aLive;
+        const aExact = selectedMeta && a.langCode === lang ? 1 : 0;
+        const bExact = selectedMeta && b.langCode === lang ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        return b.seeders - a.seeders;
+      });
+
+      const merged = [...torrentTracks.slice(0, 14), ...archResults.slice(0, 8)];
+      res.json({ tracks: merged });
+    } catch {
+      res.json({ tracks: [] });
     }
   });
 
@@ -1152,7 +1565,11 @@ async function createApp() {
 
     try {
       const controller = new AbortController();
-      req.on('close', () => controller.abort());
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          controller.abort();
+        }
+      });
       const headers: Record<string, string> = {
         'User-Agent': 'Mozilla/5.0 TorrentWebPlayer/1.0',
       };
@@ -1171,6 +1588,22 @@ async function createApp() {
       for (const h of copyHeaders) {
         const val = upstream.headers.get(h);
         if (val) res.setHeader(h, val);
+      }
+      // Override mismatched upstream MIME types (e.g. archive.org serving .m4a as audio/mpeg)
+      const ext = path.extname(parsed.pathname).toLowerCase();
+      const mimeByExt: Record<string, string> = {
+        '.m4a': 'audio/mp4',
+        '.mp4': 'video/mp4',
+        '.mp3': 'audio/mpeg',
+        '.ogg': 'audio/ogg',
+        '.opus': 'audio/ogg',
+        '.wav': 'audio/wav',
+        '.flac': 'audio/flac',
+        '.aac': 'audio/aac',
+        '.webm': 'video/webm',
+      };
+      if (mimeByExt[ext]) {
+        res.setHeader('Content-Type', mimeByExt[ext]);
       }
       if (!upstream.headers.get('accept-ranges')) {
         res.setHeader('Accept-Ranges', 'bytes');

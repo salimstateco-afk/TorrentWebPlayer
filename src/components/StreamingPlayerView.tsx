@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Captions,
   Copy,
@@ -9,6 +9,7 @@ import {
   FileText,
   Film,
   Globe,
+  Headphones,
   Image as ImageIcon,
   Loader2,
   Maximize2,
@@ -24,6 +25,7 @@ import {
   Upload,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   formatBytes,
@@ -187,6 +189,107 @@ function loadSubtitleStylePrefs(): SubtitleStylePrefs {
   }
 }
 
+const DUBBING_PREFS_STORAGE_KEY = 'twp_dubbing_prefs_v1';
+
+const AUDIO_LANG_OPTIONS = [
+  { code: 'all', label: 'All Languages' },
+  { code: 'ara', label: 'Arabic (العربية)' },
+  { code: 'eng', label: 'English' },
+  { code: 'fre', label: 'French (Français)' },
+  { code: 'spa', label: 'Spanish (Español)' },
+  { code: 'ger', label: 'German (Deutsch)' },
+  { code: 'ita', label: 'Italian (Italiano)' },
+  { code: 'tur', label: 'Turkish (Türkçe)' },
+  { code: 'rus', label: 'Russian (Русский)' },
+  { code: 'por', label: 'Portuguese' },
+  { code: 'hin', label: 'Hindi' },
+  { code: 'jpn', label: 'Japanese' },
+  { code: 'kor', label: 'Korean' },
+];
+
+function detectAudioLangLabel(text: string): string {
+  if (/\b(ara|arab|arabic|ar|مدبلج)\b/i.test(text)) return 'Arabic';
+  if (/\b(fre|fra|french|vf|vff|vfq|truefrench|fr)\b/i.test(text)) return 'French';
+  if (/\b(spa|spanish|latino|castellano|es)\b/i.test(text)) return 'Spanish';
+  if (/\b(ger|deu|german|deutsch|de)\b/i.test(text)) return 'German';
+  if (/\b(ita|italian|italiano|it)\b/i.test(text)) return 'Italian';
+  if (/\b(tur|turkish|turkce|tr)\b/i.test(text)) return 'Turkish';
+  if (/\b(rus|russian|ru)\b/i.test(text)) return 'Russian';
+  if (/\b(por|portuguese|dublado|pt-?br|pt)\b/i.test(text)) return 'Portuguese';
+  if (/\b(hin|hindi|dual\s*audio)\b/i.test(text)) return 'Hindi';
+  if (/\b(jpn|japanese|jap|jp)\b/i.test(text)) return 'Japanese';
+  if (/\b(kor|korean|ko)\b/i.test(text)) return 'Korean';
+  if (/\b(eng|english|en)\b/i.test(text)) return 'English';
+  if (/\b(multi|dual)\b/i.test(text)) return 'Multi';
+  return 'Audio';
+}
+
+interface DubbingSearchResult {
+  id: string;
+  title: string;
+  kind: 'torrent' | 'archive';
+  langCode: string;
+  languageName: string;
+  sourceLabel: string;
+  sizeBytes: number;
+  seeders: number;
+  infoHash?: string;
+  magnetUri?: string;
+  torrentDownloadUrl?: string;
+  archiveIdentifier?: string;
+}
+
+interface NativeAudioTrackItem {
+  index: number;
+  label: string;
+  language: string;
+}
+
+interface BrowserAudioTrackList {
+  length: number;
+  [index: number]: { label?: string; language?: string; enabled: boolean };
+}
+
+interface DubbingTrack {
+  id: string;
+  label: string;
+  source: 'torrent' | 'local' | 'url' | 'archive';
+  src: string;
+  languageLabel?: string;
+  downloadUrl?: string;
+  transcoded?: boolean;
+}
+
+interface DubbingPrefs {
+  dubVolume: number; // 0..1
+  origMixVolume: number; // 0..1 (0 = mute original audio during dubbing)
+}
+
+const DEFAULT_DUBBING_PREFS: DubbingPrefs = {
+  dubVolume: 1,
+  origMixVolume: 0,
+};
+
+function loadDubbingPrefs(): DubbingPrefs {
+  try {
+    const raw = localStorage.getItem(DUBBING_PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_DUBBING_PREFS;
+    const parsed = JSON.parse(raw) as Partial<DubbingPrefs>;
+    return {
+      dubVolume:
+        typeof parsed.dubVolume === 'number'
+          ? Math.min(1, Math.max(0, parsed.dubVolume))
+          : DEFAULT_DUBBING_PREFS.dubVolume,
+      origMixVolume:
+        typeof parsed.origMixVolume === 'number'
+          ? Math.min(1, Math.max(0, parsed.origMixVolume))
+          : DEFAULT_DUBBING_PREFS.origMixVolume,
+    };
+  } catch {
+    return DEFAULT_DUBBING_PREFS;
+  }
+}
+
 function inferPreviewKind(file: TorrentFileItem): FilePreviewKind {
   if (file.previewKind) return file.previewKind;
   const p = file.path.toLowerCase();
@@ -265,9 +368,21 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const subtitleUploadRef = useRef<HTMLInputElement | null>(null);
+  const dubAudioRef = useRef<HTMLAudioElement | null>(null);
+  const dubUploadRef = useRef<HTMLInputElement | null>(null);
+  const dubBlobUrlsRef = useRef<string[]>([]);
+  const dubBaseTimeRef = useRef(0);
+  const dubLastTranscodeSeekRef = useRef(0);
+  const dubTranscodeReadyRef = useRef(false);
+  const dubLoadedSrcRef = useRef('');
+  const pendingDubProbeRef = useRef<{ hash: string; idxStr: string; itemId: string; lang: string } | null>(null);
+  const probedMainVideoKeyRef = useRef('');
   const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoRetryCountRef = useRef(0);
   const lastGoodTimeRef = useRef(0);
+  const pendingAutoPlayRef = useRef(false);
+  const restoringSessionRef = useRef<Promise<boolean> | null>(null);
+  const lastRestoreAttemptAtRef = useRef(0);
 
   const [selectedAudioId, setSelectedAudioId] = useState<string>('');
   const [selectedSubtitleId, setSelectedSubtitleId] = useState<string>('off');
@@ -276,6 +391,20 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
   const [subtitleOffsetSecs, setSubtitleOffsetSecs] = useState<number>(0);
   const [subStyle, setSubStyle] = useState<SubtitleStylePrefs>(loadSubtitleStylePrefs);
   const [ccMenuOpen, setCcMenuOpen] = useState(false);
+  const [selectedDubId, setSelectedDubId] = useState<string>('original');
+  const [customDubTracks, setCustomDubTracks] = useState<DubbingTrack[]>([]);
+  const [dubOffsetSecs, setDubOffsetSecs] = useState<number>(0);
+  const [dubPrefs, setDubPrefs] = useState<DubbingPrefs>(loadDubbingPrefs);
+  const [dubMenuOpen, setDubMenuOpen] = useState(false);
+  const [dubUrlInput, setDubUrlInput] = useState('');
+  const [dubError, setDubError] = useState<string | null>(null);
+  const [dubBuffering, setDubBuffering] = useState(false);
+  const [dubLang, setDubLang] = useState<string>('ara');
+  const [onlineDubTracks, setOnlineDubTracks] = useState<DubbingSearchResult[]>([]);
+  const [searchingOnlineDub, setSearchingOnlineDub] = useState(false);
+  const [loadingOnlineDubId, setLoadingOnlineDubId] = useState<string | null>(null);
+  const [nativeAudioTracks, setNativeAudioTracks] = useState<NativeAudioTrackItem[]>([]);
+  const [selectedNativeAudioIdx, setSelectedNativeAudioIdx] = useState<number>(0);
   const [subtitleLang, setSubtitleLang] = useState<string>('all');
   const [onlineSubtitles, setOnlineSubtitles] = useState<OnlineSubtitleResult[]>([]);
   const [searchingOnlineSubs, setSearchingOnlineSubs] = useState(false);
@@ -298,6 +427,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     metadataReady: boolean;
     discoveredPeers: number;
     connectedPeers: number;
+    unchokedPeers?: number;
     downloadBps: number;
     uploadBps: number;
     verifiedPiecesCount: number;
@@ -360,6 +490,23 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
   }, [subStyle]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(DUBBING_PREFS_STORAGE_KEY, JSON.stringify(dubPrefs));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [dubPrefs]);
+
+  useEffect(() => {
+    return () => {
+      for (const url of dubBlobUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      dubBlobUrlsRef.current = [];
+    };
+  }, []);
+
+  useEffect(() => {
     if (!release) {
       setLiveFiles([]);
       setP2pTelemetry(null);
@@ -368,11 +515,23 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
 
     autoRetryCountRef.current = 0;
     lastGoodTimeRef.current = 0;
+    pendingAutoPlayRef.current = true;
     setSelectedAudioId(release.audioTracks[0]?.id ?? '');
     setSelectedSubtitleId(release.subtitleTracks[0]?.id ?? 'off');
     setTorrentSubtitles([]);
     setOnlineSubtitles([]);
     setCcMenuOpen(false);
+    setSelectedDubId('original');
+    setDubOffsetSecs(0);
+    setDubMenuOpen(false);
+    setDubError(null);
+    setDubBuffering(false);
+    pendingDubProbeRef.current = null;
+    probedMainVideoKeyRef.current = '';
+    dubLoadedSrcRef.current = '';
+    setOnlineDubTracks([]);
+    setNativeAudioTracks([]);
+    setSelectedNativeAudioIdx(0);
     setActiveFileIndex(0);
     setStreamError(null);
     setIsBuffering(false);
@@ -406,6 +565,63 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     }
   }, [release?.id, isTunnelBlocked]);
 
+  const restoreP2PSession = useCallback(async (): Promise<boolean> => {
+    if (!release?.isP2PSession || !release.magnetUri || isTunnelBlocked) return false;
+    if (restoringSessionRef.current) return restoringSessionRef.current;
+
+    const task = (async () => {
+      try {
+        lastRestoreAttemptAtRef.current = Date.now();
+        const res = await fetch('/api/p2p/add', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            magnetUri: release.magnetUri,
+            torrentUrl: release.torrentDownloadUrl,
+            waitMs: 8500,
+          }),
+        });
+        if (!res.ok) return false;
+        const data = (await res.json()) as {
+          snapshot: {
+            metadataReady: boolean;
+            discoveredPeers: number;
+            connectedPeers: number;
+            unchokedPeers?: number;
+            downloadBps: number;
+            uploadBps: number;
+            verifiedPiecesCount: number;
+            pieceCount: number;
+            seekCursorPiece: number;
+            pieceSlots: PieceState[];
+            statusMessage: string;
+          };
+          files: TorrentFileItem[];
+        };
+        setP2pTelemetry(data.snapshot);
+        if (data.snapshot.metadataReady && data.files.length > 0) {
+          setLiveFiles((prev) => {
+            if (prev.length === data.files.length && prev[0]?.directUrl) return prev;
+            setActiveFileIndex(pickBestReadableIndex(data.files));
+            return data.files;
+          });
+        }
+        return data.snapshot.metadataReady;
+      } catch {
+        return false;
+      } finally {
+        restoringSessionRef.current = null;
+      }
+    })();
+
+    restoringSessionRef.current = task;
+    return task;
+  }, [release?.isP2PSession, release?.magnetUri, release?.torrentDownloadUrl, isTunnelBlocked]);
+
+  const isLikelyUnsupportedCodec = (filePath: string) =>
+    /\.(mkv|avi|wmv|flv|mpeg|mpg|ts|m2ts)$/i.test(filePath) ||
+    /\b(x265|hevc|h\.?265|10bit|hdr10?|ac-?3|eac-?3|ddp|dts|truehd|atmos)\b/i.test(filePath);
+
   // Poll live P2P swarm metadata, peer counts, speeds & piece bitfield when running a P2P session
   useEffect(() => {
     if (!release?.isP2PSession || isTunnelBlocked) return;
@@ -414,12 +630,20 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     const poll = async () => {
       try {
         const res = await fetch(`/api/p2p/status/${encodeURIComponent(release.infoHash)}`);
-        if (!res.ok || cancelled) return;
+        if (cancelled) return;
+        if (res.status === 404) {
+          if (Date.now() - lastRestoreAttemptAtRef.current > 4000) {
+            await restoreP2PSession();
+          }
+          return;
+        }
+        if (!res.ok) return;
         const data = (await res.json()) as {
           snapshot: {
             metadataReady: boolean;
             discoveredPeers: number;
             connectedPeers: number;
+            unchokedPeers?: number;
             downloadBps: number;
             uploadBps: number;
             verifiedPiecesCount: number;
@@ -448,7 +672,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     const loop = async () => {
       await poll();
       if (cancelled) return;
-      const delay = !p2pTelemetry?.metadataReady ? 450 : 1400;
+      const delay = !p2pTelemetry?.metadataReady ? 150 : 1400;
       activeTimer = setTimeout(() => void loop(), delay);
     };
 
@@ -457,12 +681,19 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
       cancelled = true;
       if (activeTimer) clearTimeout(activeTimer);
     };
-  }, [release?.id, release?.isP2PSession, release?.infoHash, isTunnelBlocked, p2pTelemetry?.metadataReady]);
+  }, [
+    release?.id,
+    release?.isP2PSession,
+    release?.infoHash,
+    isTunnelBlocked,
+    p2pTelemetry?.metadataReady,
+    restoreP2PSession,
+  ]);
 
   const displayedFiles = liveFiles.length > 0 ? liveFiles : release?.files ?? [];
   const selectedFile = displayedFiles[activeFileIndex] ?? displayedFiles[0] ?? null;
   const waitingForP2PMetadata = Boolean(
-    release?.isP2PSession && displayedFiles.length === 0 && !p2pTelemetry?.metadataReady,
+    release?.isP2PSession && !p2pTelemetry?.metadataReady,
   );
 
   // Auto-discover and parse embedded .srt / .vtt files included inside the active torrent
@@ -627,6 +858,552 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     setCustomSubtitles((prev) => [...prev, track]);
     setSelectedSubtitleId(id);
   };
+
+  const torrentDubTracks: DubbingTrack[] = useMemo(() => {
+    if (activePreviewKind !== 'video' || displayedFiles.length === 0) return [];
+    return displayedFiles
+      .filter((f) => /\.(mp3|m4a|aac|ogg|opus|wav|flac)$/i.test(f.path) && f.directUrl)
+      .slice(0, 12)
+      .map((f, idx) => {
+        const baseName = f.path.split('/').pop() || f.path;
+        const langLabel = detectAudioLangLabel(baseName);
+        const proxied = resolveProxyUrl(f.directUrl || '');
+        return {
+          id: `torrent-dub-${idx}-${f.path}`,
+          label: `${langLabel} · ${baseName}`,
+          source: 'torrent' as const,
+          src: proxied,
+          languageLabel: langLabel,
+          downloadUrl: `${proxied}${proxied.includes('?') ? '&' : '?'}download=1`,
+        };
+      });
+  }, [activePreviewKind, displayedFiles]);
+
+  // Detect browser-native embedded audioTracks when available (e.g. multi-track MP4/WebM)
+  useEffect(() => {
+    const videoEl = mediaRef.current;
+    if (!videoEl) return;
+    const inspectTracks = () => {
+      const list = (videoEl as HTMLVideoElement & { audioTracks?: BrowserAudioTrackList }).audioTracks;
+      if (!list || list.length <= 1) {
+        setNativeAudioTracks([]);
+        return;
+      }
+      const found: NativeAudioTrackItem[] = [];
+      let enabledIdx = 0;
+      for (let i = 0; i < list.length; i++) {
+        const trk = list[i];
+        if (!trk) continue;
+        if (trk.enabled) enabledIdx = i;
+        found.push({
+          index: i,
+          language: trk.language || 'und',
+          label: trk.label || trk.language?.toUpperCase() || `Track #${i + 1}`,
+        });
+      }
+      setNativeAudioTracks(found);
+      setSelectedNativeAudioIdx(enabledIdx);
+    };
+    videoEl.addEventListener('loadedmetadata', inspectTracks);
+    inspectTracks();
+    return () => {
+      videoEl.removeEventListener('loadedmetadata', inspectTracks);
+    };
+  }, [mediaRef, resolvedMediaSrc]);
+
+  const handleSelectNativeAudio = (idx: number) => {
+    const videoEl = mediaRef.current;
+    const list = videoEl
+      ? (videoEl as HTMLVideoElement & { audioTracks?: BrowserAudioTrackList }).audioTracks
+      : undefined;
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]) list[i].enabled = i === idx;
+    }
+    setSelectedNativeAudioIdx(idx);
+    setSelectedDubId('original');
+  };
+
+  const handleSearchOnlineDubbing = async (overrideLang?: string) => {
+    if (!release || isTunnelBlocked) return;
+    const lang = overrideLang ?? dubLang;
+    setSearchingOnlineDub(true);
+    setDubError(null);
+    try {
+      const q = release.title || selectedFile?.path || '';
+      const resp = await fetch(
+        `/api/dubbing/search?q=${encodeURIComponent(q)}&lang=${encodeURIComponent(lang)}`,
+      );
+      if (!resp.ok) {
+        setDubError('Unable to search audio languages right now.');
+        return;
+      }
+      const data = (await resp.json()) as { tracks?: DubbingSearchResult[] };
+      setOnlineDubTracks(data.tracks ?? []);
+      if ((data.tracks ?? []).length === 0) {
+        setDubError('No alternate audio tracks found for this title & language. Try "All Languages" or load a local audio file.');
+      }
+    } catch {
+      setDubError('Unable to search audio languages right now.');
+    } finally {
+      setSearchingOnlineDub(false);
+    }
+  };
+
+  const handleLoadOnlineDubbing = async (item: DubbingSearchResult) => {
+    if (customDubTracks.some((t) => t.id === item.id)) {
+      setSelectedDubId(item.id);
+      setDubMenuOpen(false);
+      return;
+    }
+
+    setLoadingOnlineDubId(item.id);
+    setDubError(null);
+    try {
+      if (item.kind === 'archive' && item.archiveIdentifier) {
+        const res = await fetch(
+          `/api/release-files?archiveId=${encodeURIComponent(item.archiveIdentifier)}`,
+        );
+        if (!res.ok) {
+          setDubError('Unable to load audio files from Internet Archive.');
+          return;
+        }
+        const data = (await res.json()) as { files?: TorrentFileItem[] };
+        const audioFile = (data.files ?? []).find(
+          (f) => f.directUrl && /\.(mp3|m4a|ogg|opus|wav|flac|aac)$/i.test(f.path),
+        );
+        if (!audioFile?.directUrl) {
+          setDubError('No browser-playable audio file found inside this Archive item.');
+          return;
+        }
+        const proxied = resolveProxyUrl(audioFile.directUrl);
+        setCustomDubTracks((prev) => [
+          ...prev,
+          {
+            id: item.id,
+            label: `${item.languageName} · ${item.title}`,
+            source: 'archive',
+            src: proxied,
+            languageLabel: item.languageName,
+            downloadUrl: `${proxied}${proxied.includes('?') ? '&' : '?'}download=1`,
+          },
+        ]);
+        setSelectedDubId(item.id);
+        setDubMenuOpen(false);
+        return;
+      }
+
+      if (item.kind === 'torrent' && item.magnetUri) {
+        const res = await fetch('/api/p2p/add', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            magnetUri: item.magnetUri,
+            torrentUrl: item.torrentDownloadUrl,
+            waitMs: 9000,
+          }),
+        });
+        if (!res.ok) {
+          setDubError('Unable to connect to this audio torrent swarm.');
+          return;
+        }
+        const data = (await res.json()) as {
+          snapshot?: { metadataReady?: boolean };
+          files?: TorrentFileItem[];
+        };
+        if (!data.snapshot?.metadataReady || !data.files || data.files.length === 0) {
+          setDubError('Torrent metadata is still loading from peers. Please click Load again in a few seconds.');
+          return;
+        }
+        const pureAudio = data.files.find(
+          (f) => f.directUrl && /\.(mp3|m4a|aac|ogg|opus|wav|flac)$/i.test(f.path),
+        );
+        const mediaFallback =
+          pureAudio ??
+          data.files.find(
+            (f) => f.directUrl && /\.(mp4|m4v|webm|mkv|avi|mka|mov|ts|m2ts|wmv|flv|ogv|mpeg|mpg|ac3|eac3|dts)$/i.test(f.path),
+          );
+        if (!mediaFallback?.directUrl) {
+          setDubError('No playable audio or video file found inside this torrent.');
+          return;
+        }
+
+        // Pure audio files play natively unless unsupported; all video containers extract 128k stereo MP3
+        const isNativeBrowserPlayable = /\.(mp3|m4a|ogg|opus|wav)$/i.test(mediaFallback.path);
+
+        const streamMatch = mediaFallback.directUrl.match(/\/api\/p2p\/(?:stream|read)\/([a-f0-9]+)\/(\d+)/i);
+        const shouldTranscode = !isNativeBrowserPlayable && Boolean(streamMatch);
+        const baseAudioUrl =
+          shouldTranscode && streamMatch
+            ? `/api/p2p/audio/${streamMatch[1]}/${streamMatch[2]}`
+            : resolveProxyUrl(mediaFallback.directUrl);
+        const downloadUrl = `${baseAudioUrl}${baseAudioUrl.includes('?') ? '&' : '?'}download=1`;
+
+        setCustomDubTracks((prev) => [
+          ...prev,
+          {
+            id: item.id,
+            label: `${item.languageName} · ${item.title}${shouldTranscode ? ' (Live MP3)' : ''}`,
+            source: 'torrent',
+            src: baseAudioUrl,
+            languageLabel: item.languageName,
+            downloadUrl,
+            transcoded: shouldTranscode,
+          },
+        ]);
+        dubBaseTimeRef.current = 0;
+        setDubError(null);
+        setSelectedDubId(item.id);
+        setDubMenuOpen(false);
+
+        // Defer embedded multi-language probing until the live audio stream connects (prevents 1-seeder contention)
+        if (streamMatch) {
+          pendingDubProbeRef.current = {
+            hash: streamMatch[1],
+            idxStr: streamMatch[2],
+            itemId: item.id,
+            lang: dubLang,
+          };
+        }
+      }
+    } catch {
+      setDubError('Failed to load selected audio track.');
+    } finally {
+      setLoadingOnlineDubId(null);
+    }
+  };
+
+  const allDubTracks = useMemo(
+    () => [...torrentDubTracks, ...customDubTracks],
+    [torrentDubTracks, customDubTracks],
+  );
+
+  const activeDubTrack = useMemo(
+    () =>
+      selectedDubId === 'original'
+        ? null
+        : allDubTracks.find((t) => t.id === selectedDubId) ?? null,
+    [allDubTracks, selectedDubId],
+  );
+
+  const handleDubFileUpload = (file: File) => {
+    const objectUrl = URL.createObjectURL(file);
+    dubBlobUrlsRef.current.push(objectUrl);
+    const id = `local-dub-${Date.now()}`;
+    const langLabel = detectAudioLangLabel(file.name);
+    const track: DubbingTrack = {
+      id,
+      label: `${langLabel !== 'Audio' ? `${langLabel} · ` : ''}${file.name} (Local)`,
+      source: 'local',
+      src: objectUrl,
+      languageLabel: langLabel,
+      downloadUrl: objectUrl,
+    };
+    setCustomDubTracks((prev) => [...prev, track]);
+    setSelectedDubId(id);
+    setDubError(null);
+  };
+
+  const handleAddDubUrl = () => {
+    const raw = dubUrlInput.trim();
+    if (!raw) return;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        setDubError('Enter a valid HTTP or HTTPS direct audio URL.');
+        return;
+      }
+      const id = `url-dub-${Date.now()}`;
+      const label = parsed.pathname.split('/').pop() || parsed.hostname;
+      setCustomDubTracks((prev) => [
+        ...prev,
+        { id, label: `${decodeURIComponent(label)} (URL)`, source: 'url', src: parsed.toString() },
+      ]);
+      setSelectedDubId(id);
+      setDubUrlInput('');
+      setDubError(null);
+    } catch {
+      setDubError('Enter a valid HTTP or HTTPS direct audio URL.');
+    }
+  };
+
+  const handleRemoveCustomDub = (trackId: string) => {
+    setCustomDubTracks((prev) => prev.filter((t) => t.id !== trackId));
+    if (selectedDubId === trackId) {
+      setSelectedDubId('original');
+    }
+  };
+
+  // Sync dubbing <audio> volume/mute & original video mix whenever controls change
+  useEffect(() => {
+    const videoEl = mediaRef.current;
+    const audioEl = dubAudioRef.current;
+    if (videoEl) {
+      if (activeDubTrack && activePreviewKind === 'video' && !dubBuffering) {
+        videoEl.muted = muted || dubPrefs.origMixVolume === 0;
+        videoEl.volume = Math.max(0, Math.min(1, volume * dubPrefs.origMixVolume));
+      } else {
+        videoEl.muted = muted;
+        videoEl.volume = Math.max(0, Math.min(1, volume));
+      }
+    }
+    if (audioEl) {
+      audioEl.muted = muted;
+      audioEl.volume = Math.max(0, Math.min(1, volume * dubPrefs.dubVolume));
+      audioEl.playbackRate = playbackRate;
+    }
+  }, [activeDubTrack, activePreviewKind, dubBuffering, dubPrefs.dubVolume, dubPrefs.origMixVolume, muted, playbackRate, volume, mediaRef]);
+
+  // Real-time audio-video synchronization engine for dubbing tracks
+  useEffect(() => {
+    const videoEl = mediaRef.current;
+    const audioEl = dubAudioRef.current;
+    if (!videoEl || !audioEl) return;
+
+    if (!activeDubTrack || activePreviewKind !== 'video') {
+      audioEl.pause();
+      if (dubLoadedSrcRef.current) {
+        audioEl.removeAttribute('src');
+        audioEl.load();
+        dubLoadedSrcRef.current = '';
+      }
+      dubTranscodeReadyRef.current = false;
+      dubBaseTimeRef.current = 0;
+      setDubBuffering(false);
+      return;
+    }
+
+    const attemptPlay = () => {
+      if (!audioEl.paused || videoEl.paused || videoEl.readyState < 2) return;
+      void audioEl.play().catch((err: unknown) => {
+        const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+        if (name === 'NotAllowedError') {
+          setDubError('Click anywhere on the player to enable the alternate audio track.');
+        }
+      });
+    };
+
+    const loadTranscodedAt = (targetSecs: number) => {
+      const clamped = Math.max(0, targetSecs);
+      const sep = activeDubTrack.src.includes('?') ? '&' : '?';
+      const nextUrl =
+        clamped > 0.2 ? `${activeDubTrack.src}${sep}t=${clamped.toFixed(2)}` : activeDubTrack.src;
+      dubBaseTimeRef.current = clamped;
+      dubLastTranscodeSeekRef.current = Date.now();
+      dubTranscodeReadyRef.current = false;
+      dubLoadedSrcRef.current = nextUrl;
+      setDubBuffering(true);
+      audioEl.src = nextUrl;
+      audioEl.load();
+      attemptPlay();
+    };
+
+    // Initial load: start directly at the current video position in a single request
+    const initialTarget = Math.max(0, videoEl.currentTime + dubOffsetSecs);
+    if (activeDubTrack.transcoded) {
+      const expectedPrefix = activeDubTrack.src;
+      if (!dubLoadedSrcRef.current.startsWith(expectedPrefix)) {
+        loadTranscodedAt(initialTarget);
+      }
+    } else if (dubLoadedSrcRef.current !== activeDubTrack.src) {
+      dubBaseTimeRef.current = 0;
+      dubTranscodeReadyRef.current = false;
+      dubLoadedSrcRef.current = activeDubTrack.src;
+      setDubBuffering(true);
+      audioEl.src = activeDubTrack.src;
+      audioEl.load();
+      attemptPlay();
+    }
+
+    const syncPositionAndState = (forceSeek = false) => {
+      const target = videoEl.currentTime + dubOffsetSecs;
+      if (audioEl.playbackRate !== videoEl.playbackRate) {
+        audioEl.playbackRate = videoEl.playbackRate;
+      }
+
+      if (target < 0) {
+        if (!activeDubTrack.transcoded && Math.abs(audioEl.currentTime) > 0.05) {
+          audioEl.currentTime = 0;
+        }
+        if (!audioEl.paused) audioEl.pause();
+        return;
+      }
+
+      if (activeDubTrack.transcoded) {
+        const elapsedSinceLoad = Date.now() - dubLastTranscodeSeekRef.current;
+        // Never kill/restart an active ffmpeg stream while it is still buffering its first frames
+        if (!dubTranscodeReadyRef.current && elapsedSinceLoad < 12_000) {
+          if (videoEl.paused) {
+            if (!audioEl.paused) audioEl.pause();
+          } else {
+            attemptPlay();
+          }
+          return;
+        }
+        const effectiveAudioTime = dubBaseTimeRef.current + (audioEl.currentTime || 0);
+        const drift = Math.abs(effectiveAudioTime - target);
+        if ((forceSeek && drift > 1.2 && elapsedSinceLoad > 1_200) || (drift > 3.2 && elapsedSinceLoad > 4_000)) {
+          loadTranscodedAt(target);
+          return;
+        }
+      } else {
+        if (Number.isFinite(audioEl.duration) && audioEl.duration > 0 && target >= audioEl.duration) {
+          if (!audioEl.paused) audioEl.pause();
+          return;
+        }
+        const drift = Math.abs(audioEl.currentTime - target);
+        if (forceSeek || drift > 0.18) {
+          try {
+            audioEl.currentTime = target;
+          } catch {
+            // Ignore seek before metadata is loaded
+          }
+        }
+      }
+
+      if (videoEl.paused || videoEl.readyState < 2) {
+        if (!audioEl.paused) audioEl.pause();
+      } else {
+        attemptPlay();
+      }
+    };
+
+    const onPlay = () => syncPositionAndState(true);
+    const onPause = () => audioEl.pause();
+    const onSeeked = () => syncPositionAndState(true);
+    const onWaiting = () => audioEl.pause();
+    const onPlaying = () => syncPositionAndState(false);
+    const onRateChange = () => {
+      audioEl.playbackRate = videoEl.playbackRate;
+    };
+    const onAudioReady = () => {
+      dubTranscodeReadyRef.current = true;
+      setDubBuffering(false);
+      setDubError(null);
+      if (!activeDubTrack.transcoded) {
+        syncPositionAndState(true);
+      } else {
+        attemptPlay();
+      }
+      // Run deferred multi-track probe now that audio is actively flowing
+      const pending = pendingDubProbeRef.current;
+      if (pending && activeDubTrack.id === pending.itemId) {
+        pendingDubProbeRef.current = null;
+        void fetch(`/api/p2p/audio-tracks/${pending.hash}/${pending.idxStr}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then(
+            (probe: {
+              tracks?: Array<{ index: number; codec: string; channels: number; language: string; title: string }>;
+            } | null) => {
+              const tracks = probe?.tracks ?? [];
+              if (tracks.length <= 1) return;
+              const extraTracks: DubbingTrack[] = tracks.map((t) => {
+                const langName =
+                  AUDIO_LANG_OPTIONS.find((o) => o.code === t.language)?.label ??
+                  (t.language && t.language !== 'und' ? t.language.toUpperCase() : `Track #${t.index + 1}`);
+                const trackUrl = `/api/p2p/audio/${pending.hash}/${pending.idxStr}?a=${t.index}`;
+                return {
+                  id: `${pending.itemId}-tr-${t.index}`,
+                  label: `${langName}${t.title ? ` (${t.title})` : ''} · ${t.codec.toUpperCase()} ${t.channels}ch`,
+                  source: 'torrent',
+                  src: trackUrl,
+                  languageLabel: langName,
+                  downloadUrl: `${trackUrl}&download=1`,
+                  transcoded: true,
+                };
+              });
+              setCustomDubTracks((prev) => {
+                const existingIds = new Set(prev.map((x) => x.id));
+                const toAdd = extraTracks.filter((x) => !existingIds.has(x.id));
+                return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+              });
+            },
+          )
+          .catch(() => undefined);
+      }
+    };
+    const onUserUnlock = () => {
+      if (!videoEl.paused && audioEl.paused) {
+        attemptPlay();
+      }
+    };
+
+    videoEl.addEventListener('play', onPlay);
+    videoEl.addEventListener('pause', onPause);
+    videoEl.addEventListener('seeked', onSeeked);
+    videoEl.addEventListener('waiting', onWaiting);
+    videoEl.addEventListener('playing', onPlaying);
+    videoEl.addEventListener('ratechange', onRateChange);
+    videoEl.addEventListener('click', onUserUnlock);
+    videoEl.addEventListener('pointerdown', onUserUnlock);
+    audioEl.addEventListener('canplay', onAudioReady);
+    audioEl.addEventListener('playing', onAudioReady);
+
+    syncPositionAndState(false);
+
+    const driftTimer = setInterval(() => {
+      if (!videoEl.paused) {
+        syncPositionAndState(false);
+      }
+    }, 300);
+
+    return () => {
+      clearInterval(driftTimer);
+      videoEl.removeEventListener('play', onPlay);
+      videoEl.removeEventListener('pause', onPause);
+      videoEl.removeEventListener('seeked', onSeeked);
+      videoEl.removeEventListener('waiting', onWaiting);
+      videoEl.removeEventListener('playing', onPlaying);
+      videoEl.removeEventListener('ratechange', onRateChange);
+      videoEl.removeEventListener('click', onUserUnlock);
+      videoEl.removeEventListener('pointerdown', onUserUnlock);
+      audioEl.removeEventListener('canplay', onAudioReady);
+      audioEl.removeEventListener('playing', onAudioReady);
+    };
+  }, [activeDubTrack, activePreviewKind, dubOffsetSecs, mediaRef]);
+
+  // Auto-detect embedded multi-language audio tracks in the currently playing P2P video
+  useEffect(() => {
+    if (activePreviewKind !== 'video' || !resolvedMediaSrc || duration <= 0) return;
+    const match = resolvedMediaSrc.match(/\/api\/p2p\/stream\/([a-f0-9]+)\/(\d+)/i);
+    if (!match) return;
+    const [, hash, idxStr] = match;
+    const key = `${hash}/${idxStr}`;
+    if (probedMainVideoKeyRef.current === key) return;
+    probedMainVideoKeyRef.current = key;
+
+    void fetch(`/api/p2p/audio-tracks/${hash}/${idxStr}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (probe: {
+          tracks?: Array<{ index: number; codec: string; channels: number; language: string; title: string }>;
+        } | null) => {
+          const tracks = probe?.tracks ?? [];
+          if (tracks.length <= 1) return;
+          const embeddedDubTracks: DubbingTrack[] = tracks.map((t) => {
+            const langName =
+              AUDIO_LANG_OPTIONS.find((o) => o.code === t.language)?.label ??
+              (t.language && t.language !== 'und' ? t.language.toUpperCase() : `Track #${t.index + 1}`);
+            const trackUrl = `/api/p2p/audio/${hash}/${idxStr}?a=${t.index}`;
+            return {
+              id: `embedded-${hash}-${idxStr}-${t.index}`,
+              label: `Embedded · ${langName}${t.title ? ` (${t.title})` : ''} · ${t.codec.toUpperCase()}`,
+              source: 'torrent',
+              src: trackUrl,
+              languageLabel: langName,
+              downloadUrl: `${trackUrl}&download=1`,
+              transcoded: true,
+            };
+          });
+          setCustomDubTracks((prev) => {
+            const existingIds = new Set(prev.map((x) => x.id));
+            const toAdd = embeddedDubTracks.filter((x) => !existingIds.has(x.id));
+            return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+          });
+        },
+      )
+      .catch(() => undefined);
+  }, [activePreviewKind, resolvedMediaSrc, duration]);
 
   const handleSearchOnlineSubtitles = async (overrideLang?: string) => {
     if (!release || isTunnelBlocked) return;
@@ -890,26 +1667,93 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
               setIsBuffering(false);
               setStreamError(null);
               autoRetryCountRef.current = 0;
+              pendingAutoPlayRef.current = false;
             }}
             onCanPlay={() => {
               setIsBuffering(false);
+              if (pendingAutoPlayRef.current && mediaRef.current && mediaRef.current.paused) {
+                pendingAutoPlayRef.current = false;
+                void mediaRef.current.play().catch(() => undefined);
+              }
             }}
             onError={() => {
               if (
-                isMediaTransportActive &&
-                resolvedMediaSrc &&
-                !resolvedMediaSrc.startsWith('/api/fallback-audio')
+                !isMediaTransportActive ||
+                !resolvedMediaSrc ||
+                resolvedMediaSrc.startsWith('/api/fallback-audio')
               ) {
-                const lowerPath = (selectedFile?.path ?? '').toLowerCase();
-                if (/\.(mkv|avi|wmv|flv|mpeg|mpg|ts|m2ts)$/.test(lowerPath)) {
+                return;
+              }
+              const mediaErrCode = mediaRef.current?.error?.code ?? 0;
+              const filePath = selectedFile?.path ?? release?.title ?? '';
+
+              if (isLikelyUnsupportedCodec(filePath)) {
+                setIsBuffering(false);
+                setStreamError(
+                  'Browser cannot natively decode this video/audio format (e.g. MKV / x265 HEVC / 10-bit / AC-3). Choose an H.264 MP4 file, open the stream URL in VLC / MPV, or download it.',
+                );
+                return;
+              }
+
+              void (async () => {
+                let unchokedPeers: number | undefined;
+                let verifiedPieces: number | undefined;
+                let sessionHealthy = false;
+                let sessionMissing = false;
+
+                if (release?.isP2PSession) {
+                  try {
+                    const stRes = await fetch(
+                      `/api/p2p/status/${encodeURIComponent(release.infoHash)}`,
+                    );
+                    if (stRes.status === 404) {
+                      sessionMissing = true;
+                    } else if (stRes.ok) {
+                      const stJson = (await stRes.json()) as {
+                        snapshot?: {
+                          metadataReady?: boolean;
+                          unchokedPeers?: number;
+                          verifiedPiecesCount?: number;
+                        };
+                      };
+                      sessionHealthy = Boolean(stJson.snapshot?.metadataReady);
+                      unchokedPeers = stJson.snapshot?.unchokedPeers;
+                      verifiedPieces = stJson.snapshot?.verifiedPiecesCount;
+                    }
+                  } catch {
+                    // Network hiccup — fall through to retry
+                  }
+                }
+
+                if (sessionMissing && release?.magnetUri) {
+                  setIsBuffering(true);
+                  const restored = await restoreP2PSession();
+                  const el = mediaRef.current;
+                  if (restored && el && resolvedMediaSrc) {
+                    el.src = resolvedMediaSrc;
+                    el.load();
+                    void el.play().catch(() => undefined);
+                    return;
+                  }
+                }
+
+                if (
+                  (mediaErrCode === 3 || mediaErrCode === 4) &&
+                  sessionHealthy &&
+                  ((unchokedPeers ?? 0) > 0 || (verifiedPieces ?? 0) > 0)
+                ) {
                   setIsBuffering(false);
                   setStreamError(
-                    'Browser cannot natively decode this container or audio codec (e.g. MKV / AVI / AC-3). Select an MP4/WebM file, download directly, or open the P2P stream URL in VLC / MPV.',
+                    'Browser cannot natively decode this video/audio format (e.g. HEVC / x265 / AC-3 / DTS inside MP4). Choose an H.264 MP4 release, open the stream URL in VLC / MPV, or download it.',
                   );
-                } else if (autoRetryCountRef.current < 2 && mediaRef.current) {
+                  return;
+                }
+
+                if (autoRetryCountRef.current < 2 && mediaRef.current) {
                   autoRetryCountRef.current += 1;
                   setIsBuffering(true);
                   const resumeAt = lastGoodTimeRef.current;
+                  const delay = unchokedPeers === 0 ? 2500 : 1200;
                   setTimeout(() => {
                     const el = mediaRef.current;
                     if (!el || !resolvedMediaSrc) return;
@@ -925,14 +1769,21 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                     } else {
                       void el.play().catch(() => undefined);
                     }
-                  }, 1200);
-                } else {
-                  setIsBuffering(false);
+                  }, delay);
+                  return;
+                }
+
+                setIsBuffering(false);
+                if (release?.isP2PSession && unchokedPeers === 0) {
                   setStreamError(
-                    'P2P swarm buffer timed out waiting for peer pieces. Click Retry Direct Stream or open the P2P URL in VLC / MPV.',
+                    'No unchoked seeders are responding for this torrent yet. Click Retry Direct Stream, pick a higher-seeder release, or open the P2P URL in VLC / MPV.',
+                  );
+                } else {
+                  setStreamError(
+                    'Stream interrupted while loading media from peers. Click Retry Direct Stream or open the P2P URL in VLC / MPV.',
                   );
                 }
-              }
+              })();
             }}
             className={`w-full h-full object-contain cursor-pointer ${
               !loadingFiles && !waitingForP2PMetadata && activePreviewKind === 'video'
@@ -940,6 +1791,91 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                 : 'opacity-0 absolute inset-0 pointer-events-none'
             }`}
           />
+
+          <audio
+            ref={dubAudioRef}
+            preload="auto"
+            onError={(e) => {
+              const el = e.currentTarget;
+              if (!activeDubTrack || !el.getAttribute('src')) return;
+              if (el.error?.code === MediaError.MEDIA_ERR_ABORTED) return;
+              // Auto-fallback to live MP3 transcode if a native P2P torrent audio file fails to decode
+              if (!activeDubTrack.transcoded) {
+                const match = activeDubTrack.src.match(/\/api\/p2p\/(?:stream|read)\/([a-f0-9]+)\/(\d+)/i);
+                if (match) {
+                  const fallbackSrc = `/api/p2p/audio/${match[1]}/${match[2]}`;
+                  setCustomDubTracks((prev) => {
+                    const exists = prev.some((t) => t.id === activeDubTrack.id);
+                    if (exists) {
+                      return prev.map((t) =>
+                        t.id === activeDubTrack.id
+                          ? { ...t, src: fallbackSrc, downloadUrl: `${fallbackSrc}?download=1`, transcoded: true }
+                          : t,
+                      );
+                    }
+                    return [
+                      ...prev,
+                      {
+                        ...activeDubTrack,
+                        id: `${activeDubTrack.id}-mp3`,
+                        src: fallbackSrc,
+                        downloadUrl: `${fallbackSrc}?download=1`,
+                        transcoded: true,
+                      },
+                    ];
+                  });
+                  setSelectedDubId((prevId) =>
+                    customDubTracks.some((t) => t.id === prevId) ? prevId : `${activeDubTrack.id}-mp3`,
+                  );
+                  return;
+                }
+              }
+              setDubBuffering(false);
+              setDubError('Unable to play this dubbing audio track. Check the file format or try another language source.');
+            }}
+            onCanPlay={() => {
+              setDubBuffering(false);
+              setDubError(null);
+            }}
+            className="hidden"
+          />
+
+          {activeDubTrack && activePreviewKind === 'video' && (dubBuffering || dubError) && (
+            <div className="absolute top-4 right-4 z-30 max-w-xs px-3 py-1.5 rounded-lg bg-[#0B0E14]/90 backdrop-blur border border-white/[0.12] text-[11px] flex items-center gap-2 shadow-lg">
+              {dubError ? (
+                <>
+                  <span className="text-red-300 leading-snug">{dubError}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDubError(null);
+                      if (dubAudioRef.current) {
+                        const target = Math.max(0, (mediaRef.current?.currentTime ?? 0) + dubOffsetSecs);
+                        const sep = activeDubTrack.src.includes('?') ? '&' : '?';
+                        const nextUrl =
+                          activeDubTrack.transcoded && target > 0.2
+                            ? `${activeDubTrack.src}${sep}t=${target.toFixed(2)}`
+                            : activeDubTrack.src;
+                        dubBaseTimeRef.current = activeDubTrack.transcoded ? target : 0;
+                        dubLastTranscodeSeekRef.current = Date.now();
+                        dubTranscodeReadyRef.current = false;
+                        dubLoadedSrcRef.current = nextUrl;
+                        setDubBuffering(true);
+                        dubAudioRef.current.src = nextUrl;
+                        dubAudioRef.current.load();
+                        void dubAudioRef.current.play().catch(() => undefined);
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-semibold shrink-0"
+                  >
+                    Retry
+                  </button>
+                </>
+              ) : (
+                <span className="text-amber-200">Loading {activeDubTrack.languageLabel || 'alternate'} audio...</span>
+              )}
+            </div>
+          )}
 
           {isFullscreen && isMediaTransportActive && (
             <div
@@ -1147,11 +2083,16 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                     autoRetryCountRef.current = 0;
                     setStreamError(null);
                     setIsBuffering(true);
-                    if (mediaRef.current && resolvedMediaSrc) {
-                      mediaRef.current.src = resolvedMediaSrc;
-                      mediaRef.current.load();
-                      void mediaRef.current.play().catch(() => undefined);
-                    }
+                    void (async () => {
+                      if (release?.isP2PSession && release.magnetUri) {
+                        await restoreP2PSession();
+                      }
+                      if (mediaRef.current && resolvedMediaSrc) {
+                        mediaRef.current.src = resolvedMediaSrc;
+                        mediaRef.current.load();
+                        void mediaRef.current.play().catch(() => undefined);
+                      }
+                    })();
                   }}
                   className="px-4 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-colors"
                 >
@@ -1345,12 +2286,298 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                   ))}
                 </select>
 
+                {activePreviewKind === 'video' && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !dubMenuOpen;
+                        setDubMenuOpen(next);
+                        setCcMenuOpen(false);
+                        if (next && onlineDubTracks.length === 0 && !searchingOnlineDub) {
+                          void handleSearchOnlineDubbing();
+                        }
+                        revealFsControls();
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                        activeDubTrack
+                          ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                          : 'bg-[#0B0E14] border-white/[0.1] text-slate-300 hover:text-white'
+                      }`}
+                      title="Dubbing Audio & Sync"
+                      aria-label="Dubbing audio and sync"
+                    >
+                      <Headphones className="w-4 h-4" />
+                      <span className="hidden sm:inline">DUB</span>
+                    </button>
+
+                    {dubMenuOpen && (
+                      <div className="absolute right-0 bottom-full mb-3 w-80 max-h-[26rem] overflow-y-auto rounded-xl bg-[#0F141E]/95 border border-white/[0.14] shadow-2xl p-3.5 space-y-3 backdrop-blur-md z-40">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
+                            <Headphones className="w-3.5 h-3.5 text-amber-400" />
+                            <span>Dubbing Audio & Sync</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => dubUploadRef.current?.click()}
+                            className="text-[11px] text-amber-400 hover:text-amber-300"
+                          >
+                            + Load Audio
+                          </button>
+                        </div>
+
+                        <div className="space-y-1 max-h-28 overflow-y-auto">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDubId('original');
+                              setDubMenuOpen(false);
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs ${
+                              selectedDubId === 'original'
+                                ? 'bg-amber-500/20 text-amber-300 font-medium'
+                                : 'text-slate-300 hover:bg-white/[0.06]'
+                            }`}
+                          >
+                            Original Video Audio
+                          </button>
+                          {allDubTracks.map((trk) => (
+                            <button
+                              key={trk.id}
+                              type="button"
+                              onClick={() => {
+                                setDubError(null);
+                                setSelectedDubId(trk.id);
+                                setDubMenuOpen(false);
+                              }}
+                              className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs truncate ${
+                                selectedDubId === trk.id
+                                  ? 'bg-amber-500/20 text-amber-300 font-medium'
+                                  : 'text-slate-300 hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              {trk.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {activeDubTrack && (
+                          <div className="pt-2 border-t border-white/[0.08] space-y-2.5">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-slate-400">Dubbing Volume</span>
+                                <span className="font-mono text-amber-300">
+                                  {Math.round(dubPrefs.dubVolume * 100)}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                value={dubPrefs.dubVolume}
+                                onChange={(e) =>
+                                  setDubPrefs((p) => ({ ...p, dubVolume: Number(e.target.value) }))
+                                }
+                                aria-label="Quick dubbing volume"
+                                className="w-full accent-amber-500 h-1 bg-slate-800 rounded cursor-pointer"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-slate-400">Original Mix</span>
+                                <span className="font-mono text-slate-300">
+                                  {dubPrefs.origMixVolume === 0
+                                    ? 'Muted'
+                                    : `${Math.round(dubPrefs.origMixVolume * 100)}%`}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                value={dubPrefs.origMixVolume}
+                                onChange={(e) =>
+                                  setDubPrefs((p) => ({
+                                    ...p,
+                                    origMixVolume: Number(e.target.value),
+                                  }))
+                                }
+                                aria-label="Quick original audio mix"
+                                className="w-full accent-amber-500 h-1 bg-slate-800 rounded cursor-pointer"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-[11px] text-slate-400">Sync</span>
+                              <div className="flex items-center gap-1 font-mono text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDubOffsetSecs((s) => Number((s - 0.5).toFixed(2)))
+                                  }
+                                  className="px-1.5 py-0.5 bg-[#0B0E14] border border-white/[0.1] rounded text-slate-300 hover:text-white"
+                                >
+                                  -0.5s
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDubOffsetSecs((s) => Number((s - 0.1).toFixed(2)))
+                                  }
+                                  className="px-1.5 py-0.5 bg-[#0B0E14] border border-white/[0.1] rounded text-slate-300 hover:text-white"
+                                >
+                                  -0.1s
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDubOffsetSecs(0)}
+                                  className="px-1.5 py-0.5 bg-[#0B0E14] border border-white/[0.1] rounded text-amber-300 tabular-nums"
+                                  title="Reset dubbing sync"
+                                >
+                                  {dubOffsetSecs > 0 ? `+${dubOffsetSecs}s` : `${dubOffsetSecs}s`}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDubOffsetSecs((s) => Number((s + 0.1).toFixed(2)))
+                                  }
+                                  className="px-1.5 py-0.5 bg-[#0B0E14] border border-white/[0.1] rounded text-slate-300 hover:text-white"
+                                >
+                                  +0.1s
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDubOffsetSecs((s) => Number((s + 0.5).toFixed(2)))
+                                  }
+                                  className="px-1.5 py-0.5 bg-[#0B0E14] border border-white/[0.1] rounded text-slate-300 hover:text-white"
+                                >
+                                  +0.5s
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={dubLang}
+                              onChange={(e) => {
+                                const nextLang = e.target.value;
+                                setDubLang(nextLang);
+                                void handleSearchOnlineDubbing(nextLang);
+                              }}
+                              aria-label="Audio dubbing language"
+                              className="flex-1 px-2 py-1.5 text-[11px] bg-[#0B0E14] border border-white/[0.1] rounded-lg text-slate-200"
+                            >
+                              {AUDIO_LANG_OPTIONS.map((opt) => (
+                                <option key={opt.code} value={opt.code}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={searchingOnlineDub}
+                              onClick={() => void handleSearchOnlineDubbing()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg shrink-0"
+                            >
+                              <Search className="w-3 h-3" />
+                              <span>{searchingOnlineDub ? '...' : 'Find'}</span>
+                            </button>
+                          </div>
+
+                          {onlineDubTracks.length > 0 && (
+                            <div className="max-h-28 overflow-y-auto space-y-1">
+                              {onlineDubTracks.slice(0, 8).map((item) => (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  disabled={loadingOnlineDubId === item.id}
+                                  onClick={() => void handleLoadOnlineDubbing(item)}
+                                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left text-[11px] bg-[#0B0E14] hover:bg-white/[0.08] text-slate-300 border border-white/[0.06]"
+                                >
+                                  <span className="truncate">
+                                    <span className="text-amber-400 font-medium mr-1">
+                                      {item.languageName}
+                                    </span>
+                                    {item.title}
+                                  </span>
+                                  <span className="text-[10px] shrink-0 tabular-nums">
+                                    {loadingOnlineDubId === item.id ? (
+                                      <span className="text-amber-300">Loading...</span>
+                                    ) : item.kind === 'torrent' ? (
+                                      <span className={item.seeders > 0 ? 'text-emerald-400' : 'text-slate-500'}>
+                                        {item.seeders}s
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400">Load</span>
+                                    )}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {(dubBuffering || dubError) && (
+                            <div
+                              className={`text-[10px] px-2 py-1.5 rounded-lg border ${
+                                dubError
+                                  ? 'bg-red-500/10 border-red-500/30 text-red-300'
+                                  : 'bg-amber-500/10 border-amber-500/25 text-amber-200'
+                              }`}
+                            >
+                              {dubError ? (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span>{dubError}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDubError(null);
+                                      dubLoadedSrcRef.current = '';
+                                      if (activeDubTrack && dubAudioRef.current) {
+                                        const target = Math.max(0, (mediaRef.current?.currentTime ?? 0) + dubOffsetSecs);
+                                        const sep = activeDubTrack.src.includes('?') ? '&' : '?';
+                                        const nextUrl =
+                                          activeDubTrack.transcoded && target > 0.2
+                                            ? `${activeDubTrack.src}${sep}t=${target.toFixed(2)}`
+                                            : activeDubTrack.src;
+                                        dubBaseTimeRef.current = activeDubTrack.transcoded ? target : 0;
+                                        dubLastTranscodeSeekRef.current = Date.now();
+                                        dubTranscodeReadyRef.current = false;
+                                        dubLoadedSrcRef.current = nextUrl;
+                                        setDubBuffering(true);
+                                        dubAudioRef.current.src = nextUrl;
+                                        dubAudioRef.current.load();
+                                        void dubAudioRef.current.play().catch(() => undefined);
+                                      }
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-white/[0.08] text-white shrink-0"
+                                  >
+                                    Retry
+                                  </button>
+                                </div>
+                              ) : (
+                                'Connecting alternate audio track...'
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="relative">
                   <button
                     type="button"
                     onClick={() => {
                       const next = !ccMenuOpen;
                       setCcMenuOpen(next);
+                      setDubMenuOpen(false);
                       if (next && onlineSubtitles.length === 0 && !searchingOnlineSubs) {
                         void handleSearchOnlineSubtitles();
                       }
@@ -1848,6 +3075,322 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                     </button>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {isMediaTransportActive && activePreviewKind === 'video' && (
+            <div className="space-y-2.5 pt-4 border-t border-white/[0.07]">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                  <Headphones className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Dubbing Audio & Sync</span>
+                </div>
+                <input
+                  ref={dubUploadRef}
+                  type="file"
+                  accept="audio/*,.mp3,.m4a,.aac,.ogg,.opus,.wav,.flac"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) handleDubFileUpload(file);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => dubUploadRef.current?.click()}
+                  className="inline-flex items-center gap-1 text-[11px] text-amber-400 hover:text-amber-300"
+                >
+                  <Upload className="w-3 h-3" />
+                  <span>Load Audio Track</span>
+                </button>
+              </div>
+
+              <select
+                value={selectedDubId}
+                onChange={(e) => {
+                  setSelectedDubId(e.target.value);
+                  setDubError(null);
+                }}
+                aria-label="Dubbing audio track"
+                className="w-full px-3 py-2 text-xs bg-[#0B0E14] border border-white/[0.1] rounded-lg text-slate-200 focus:outline-none focus:border-amber-500"
+              >
+                <option value="original">Original Video Audio</option>
+                {allDubTracks.map((trk) => (
+                  <option key={trk.id} value={trk.id}>
+                    {trk.label}
+                  </option>
+                ))}
+              </select>
+
+              {customDubTracks.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {customDubTracks.map((trk) => (
+                    <span
+                      key={trk.id}
+                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11px] border ${
+                        selectedDubId === trk.id
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                          : 'bg-[#0B0E14] border-white/[0.08] text-slate-300'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDubId(trk.id)}
+                        className="truncate max-w-[180px]"
+                      >
+                        {trk.label}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveCustomDub(trk.id)}
+                        aria-label={`Remove ${trk.label}`}
+                        className="text-slate-400 hover:text-red-300"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="url"
+                  value={dubUrlInput}
+                  onChange={(e) => setDubUrlInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleAddDubUrl();
+                  }}
+                  placeholder="Direct HTTPS dubbing audio URL (.mp3, .m4a, .ogg)"
+                  aria-label="Direct dubbing audio URL"
+                  className="flex-1 px-2.5 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.1] rounded-lg text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddDubUrl}
+                  className="px-3 py-1.5 text-xs font-medium bg-[#1A2130] hover:bg-[#232D42] text-slate-200 border border-white/[0.1] rounded-lg shrink-0"
+                >
+                  Add
+                </button>
+              </div>
+
+              {dubError && (
+                <p className="text-[11px] text-red-300">{dubError}</p>
+              )}
+
+              {activeDubTrack && (
+                <div className="p-3 rounded-lg bg-[#0B0E14] border border-white/[0.07] space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">Dubbing Volume</span>
+                        <span className="font-mono text-amber-300 tabular-nums">
+                          {Math.round(dubPrefs.dubVolume * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={dubPrefs.dubVolume}
+                        onChange={(e) =>
+                          setDubPrefs((p) => ({ ...p, dubVolume: Number(e.target.value) }))
+                        }
+                        aria-label="Dubbing volume"
+                        className="w-full accent-amber-500 h-1 bg-slate-800 rounded cursor-pointer"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">Original Audio Mix</span>
+                        <span className="font-mono text-slate-300 tabular-nums">
+                          {dubPrefs.origMixVolume === 0
+                            ? 'Muted'
+                            : `${Math.round(dubPrefs.origMixVolume * 100)}%`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={dubPrefs.origMixVolume}
+                        onChange={(e) =>
+                          setDubPrefs((p) => ({ ...p, origMixVolume: Number(e.target.value) }))
+                        }
+                        aria-label="Original video audio mix"
+                        className="w-full accent-amber-500 h-1 bg-slate-800 rounded cursor-pointer"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-2 border-t border-white/[0.06]">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-400">Dubbing Sync Offset (Video vs Audio)</span>
+                      <span className="font-mono text-amber-300 tabular-nums">
+                        {dubOffsetSecs > 0
+                          ? `+${dubOffsetSecs}s (Audio Ahead)`
+                          : dubOffsetSecs < 0
+                            ? `${dubOffsetSecs}s (Audio Delayed)`
+                            : '0.0s (Synced)'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[-2, -0.5, -0.1].map((step) => (
+                        <button
+                          key={step}
+                          type="button"
+                          onClick={() =>
+                            setDubOffsetSecs((s) => Math.max(-30, Number((s + step).toFixed(2))))
+                          }
+                          className="px-2 py-1 text-[11px] font-mono bg-[#131823] border border-white/[0.1] rounded text-slate-300 hover:text-white"
+                          title={`Delay dubbing audio by ${Math.abs(step)}s`}
+                        >
+                          {step}s
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setDubOffsetSecs(0)}
+                        className="px-2.5 py-1 text-[11px] font-mono bg-[#1A2130] border border-white/[0.12] rounded text-amber-300 hover:bg-[#232D42]"
+                      >
+                        Reset
+                      </button>
+                      {[0.1, 0.5, 2].map((step) => (
+                        <button
+                          key={step}
+                          type="button"
+                          onClick={() =>
+                            setDubOffsetSecs((s) => Math.min(30, Number((s + step).toFixed(2))))
+                          }
+                          className="px-2 py-1 text-[11px] font-mono bg-[#131823] border border-white/[0.1] rounded text-slate-300 hover:text-white"
+                          title={`Advance dubbing audio by ${step}s`}
+                        >
+                          +{step}s
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="range"
+                      min={-15}
+                      max={15}
+                      step={0.05}
+                      value={Math.max(-15, Math.min(15, dubOffsetSecs))}
+                      onChange={(e) => setDubOffsetSecs(Number(e.target.value))}
+                      aria-label="Dubbing sync slider"
+                      className="w-full accent-amber-500 h-1 bg-slate-800 rounded cursor-pointer"
+                    />
+                  </div>
+
+                  {activeDubTrack.downloadUrl && (
+                    <div className="pt-2 border-t border-white/[0.06] flex justify-end">
+                      <a
+                        href={activeDubTrack.downloadUrl}
+                        download={activeDubTrack.label}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium bg-[#1A2130] hover:bg-[#232D42] text-amber-300 border border-white/[0.1] rounded-lg transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download Audio Track</span>
+                      </a>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {nativeAudioTracks.length > 1 && (
+                <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
+                  <span className="block text-[11px] text-slate-400">
+                    Embedded Video Audio Languages
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {nativeAudioTracks.map((nt) => (
+                      <button
+                        key={nt.index}
+                        type="button"
+                        onClick={() => handleSelectNativeAudio(nt.index)}
+                        className={`px-2.5 py-1 text-[11px] rounded-lg border transition-colors ${
+                          selectedDubId === 'original' && selectedNativeAudioIdx === nt.index
+                            ? 'bg-amber-500/20 border-amber-500/40 text-amber-200'
+                            : 'bg-[#0B0E14] border-white/[0.08] text-slate-300 hover:border-white/[0.18]'
+                        }`}
+                      >
+                        {nt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Search & Download Alternate Audio Languages */}
+              <div className="pt-2 space-y-2 border-t border-white/[0.06]">
+                <div className="flex items-center gap-2">
+                  <Globe className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <select
+                    value={dubLang}
+                    onChange={(e) => setDubLang(e.target.value)}
+                    aria-label="Select audio language to download"
+                    className="flex-1 px-2.5 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.1] rounded-lg text-slate-200"
+                  >
+                    {AUDIO_LANG_OPTIONS.map((opt) => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={searchingOnlineDub}
+                    onClick={() => void handleSearchOnlineDubbing()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-colors shrink-0"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>{searchingOnlineDub ? 'Searching...' : 'Find Audio'}</span>
+                  </button>
+                </div>
+
+                {onlineDubTracks.length > 0 && (
+                  <div className="max-h-44 overflow-y-auto space-y-1.5">
+                    {onlineDubTracks.map((item) => {
+                      const isLoaded = selectedDubId === item.id;
+                      const isLoading = loadingOnlineDubId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs border transition-colors ${
+                            isLoaded
+                              ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                              : 'bg-[#0B0E14] border-white/[0.06] text-slate-300'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate font-medium">
+                              <span className="text-amber-400 mr-1.5">{item.languageName}</span>
+                              {item.title}
+                            </p>
+                            <p className="text-[10px] text-slate-500 tabular-nums truncate">
+                              {item.sourceLabel}
+                              {item.sizeBytes > 0 ? ` · ${formatBytes(item.sizeBytes)}` : ''}
+                              {item.kind === 'torrent' ? ` · ${item.seeders} seeders` : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isLoading}
+                              onClick={() => void handleLoadOnlineDubbing(item)}
+                              className="px-2.5 py-1 text-[11px] font-semibold bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/35 rounded transition-colors"
+                            >
+                              {isLoading ? 'Loading...' : isLoaded ? 'Active' : 'Load & Sync'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           )}

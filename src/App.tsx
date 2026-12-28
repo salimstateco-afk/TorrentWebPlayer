@@ -338,12 +338,7 @@ export default function App() {
         return [buildQueueItem(release, playImmediately ? 'streaming' : 'downloading'), ...updated];
       });
 
-      if (
-        release.isP2PSession &&
-        release.magnetUri &&
-        !release.id.startsWith('p2p-') &&
-        !release.id.startsWith('torrent-')
-      ) {
+      if (release.isP2PSession && release.magnetUri) {
         void fetch('/api/p2p/add', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -450,20 +445,10 @@ export default function App() {
   const handleChangeVolume = useCallback((vol: number) => {
     setVolume(vol);
     setMuted(vol === 0);
-    if (mediaRef.current) {
-      mediaRef.current.volume = vol;
-      mediaRef.current.muted = vol === 0;
-    }
   }, []);
 
   const handleToggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const next = !prev;
-      if (mediaRef.current) {
-        mediaRef.current.muted = next;
-      }
-      return next;
-    });
+    setMuted((prev) => !prev);
   }, []);
 
   const handleTogglePauseQueue = useCallback((itemId: string) => {
