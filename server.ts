@@ -375,6 +375,7 @@ async function createApp() {
           res.destroy();
         }
       });
+      res.socket?.setNoDelay(true);
       res.flushHeaders();
       stream.pipe(res);
     } catch {

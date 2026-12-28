@@ -11,12 +11,21 @@ import { detectPreviewKind } from './bencode.ts';
 import type { FilePreviewKind, PieceState } from '../src/types/torrent.ts';
 
 const BLOCK_SIZE = 16 * 1024;
-const MAX_CONCURRENT_PEERS = 160;
+const MAX_CONCURRENT_PEERS = 128;
 const MAX_CACHED_PIECES = 256;
 const LOOKAHEAD_PIECES = 20;
-const INITIAL_INFLIGHT_PER_PEER = 16;
-const MAX_INFLIGHT_PER_PEER = 64;
+const INITIAL_INFLIGHT_PER_PEER = 12;
+const MAX_INFLIGHT_PER_PEER = 48;
 const PARALLEL_LOOKAHEAD_COUNT = 5;
+
+interface PieceProgress {
+  pieceLen: number;
+  receivedBlocks: Array<Buffer | null>;
+  emittedUpTo: number;
+  completed: boolean;
+  failedError: Error | null;
+  listeners: Set<() => void>;
+}
 
 export interface P2PFileEntry {
   index: number;
@@ -174,6 +183,7 @@ class P2PTorrentSession {
   private pieceHashes: Buffer = Buffer.alloc(0);
   private verifiedCache = new Map<number, Buffer>();
   private inFlightPieces = new Map<number, Promise<Buffer>>();
+  private activePieceProgress = new Map<number, PieceProgress>();
   private prioritySet = new Set<number>();
   private discoveredPeers = new Set<string>();
   private deadPeerCooldown = new Map<string, number>();
@@ -424,7 +434,7 @@ class P2PTorrentSession {
 
     if (this.peers.size < MAX_CONCURRENT_PEERS) {
       this.connectPeer(host, port);
-    } else if (this.pendingPeerQueue.length < 400) {
+    } else if (this.pendingPeerQueue.length < 500) {
       this.pendingPeerQueue.push({ host, port });
     }
   }
@@ -822,8 +832,8 @@ class P2PTorrentSession {
   }
 
   private getPeerPipelineLimit(p: PeerConnection): number {
-    if (p.completedBlocks >= 32 && p.failCount === 0) return MAX_INFLIGHT_PER_PEER;
-    if (p.completedBlocks >= 8) return 32;
+    if (p.completedBlocks >= 20 && p.failCount === 0) return MAX_INFLIGHT_PER_PEER;
+    if (p.completedBlocks >= 6) return 24;
     return INITIAL_INFLIGHT_PER_PEER;
   }
 
@@ -865,6 +875,20 @@ class P2PTorrentSession {
 
     const numBlocks = Math.ceil(pieceLen / BLOCK_SIZE);
     const receivedBlocks: Array<Buffer | null> = Array.from({ length: numBlocks }, () => null);
+    const progress: PieceProgress = {
+      pieceLen,
+      receivedBlocks,
+      emittedUpTo: 0,
+      completed: false,
+      failedError: null,
+      listeners: new Set(),
+    };
+    this.activePieceProgress.set(pieceIndex, progress);
+
+    const notifyProgress = () => {
+      for (const fn of progress.listeners) fn();
+    };
+
     const inFlightSince = new Map<number, number>();
     const lastPeerForBlock = new Map<number, string>();
     const startedAt = Date.now();
@@ -880,166 +904,204 @@ class P2PTorrentSession {
       }
     };
 
-    while (!this.destroyed && Date.now() < deadline) {
-      let missingCount = 0;
-      for (let i = 0; i < numBlocks; i++) {
-        if (!receivedBlocks[i]) missingCount++;
-      }
-
-      if (missingCount === 0) {
-        const pieceBuf = Buffer.concat(receivedBlocks as Buffer[], pieceLen);
-        if (this.verifyPieceHash(pieceIndex, pieceBuf)) {
-          this.cacheVerifiedPiece(pieceIndex, pieceBuf);
-          this.scheduleLookahead(pieceIndex);
-          return pieceBuf;
+    try {
+      while (!this.destroyed && Date.now() < deadline) {
+        let missingCount = 0;
+        for (let i = 0; i < numBlocks; i++) {
+          if (!receivedBlocks[i]) missingCount++;
         }
-        for (let i = 0; i < numBlocks; i++) receivedBlocks[i] = null;
-        inFlightSince.clear();
-        lastPeerForBlock.clear();
-        continue;
-      }
 
-      const rankNow = Date.now();
-      const peerRate = (p: PeerConnection) =>
-        p.completedBlocks / Math.max(0.5, (rankNow - p.connectedAt) / 1000);
-      const candidates = Array.from(this.peers.values())
-        .filter(
-          (p) =>
-            p.unchoked &&
-            !p.wire.destroyed &&
-            p.wire.peerPieces.get(pieceIndex) &&
-            p.inFlightBlocks < this.getPeerPipelineLimit(p),
-        )
-        .sort(
-          (a, b) =>
-            peerRate(b) - peerRate(a) ||
-            a.failCount - b.failCount ||
-            a.inFlightBlocks - b.inFlightBlocks,
-        );
-
-      if (candidates.length === 0) {
-        if (Date.now() - startedAt > 4000) {
-          this.statusMessage = 'Waiting for unchoked seeders — searching DHT & trackers...';
-        }
-        if (Date.now() - startedAt > 2500 && Date.now() - this.lastReplenishAt > 6_000) {
-          this.lastReplenishAt = Date.now();
-          this.replenishSwarm();
-        }
-        if (!triedWebSeed && this.webSeeds.length > 0 && Date.now() - startedAt >= 1200) {
-          triedWebSeed = true;
-          const wsBuf = await this.fetchPieceFromWebSeeds(pieceIndex, pieceLen);
-          if (wsBuf) {
-            this.cacheVerifiedPiece(pieceIndex, wsBuf);
+        if (missingCount === 0) {
+          const pieceBuf = Buffer.concat(receivedBlocks as Buffer[], pieceLen);
+          if (this.verifyPieceHash(pieceIndex, pieceBuf)) {
+            this.cacheVerifiedPiece(pieceIndex, pieceBuf);
+            progress.completed = true;
+            notifyProgress();
             this.scheduleLookahead(pieceIndex);
-            return wsBuf;
+            return pieceBuf;
           }
+          // If bytes were already streamed progressively, fail cleanly so client retries
+          if (progress.emittedUpTo > 0) {
+            const err = new Error(`Piece #${pieceIndex} failed SHA-1 verification`);
+            progress.failedError = err;
+            notifyProgress();
+            throw err;
+          }
+          for (let i = 0; i < numBlocks; i++) receivedBlocks[i] = null;
+          inFlightSince.clear();
+          lastPeerForBlock.clear();
+          continue;
         }
-        await new Promise<void>((resolve) => {
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            this.swarmWakeListeners.delete(finish);
-            resolve();
-          };
-          const timer = setTimeout(finish, 50);
-          this.swarmWakeListeners.add(finish);
-        });
-        continue;
-      }
 
-      const now = Date.now();
-      const endgame = missingCount <= 32;
-      const hedgeWaitMs = endgame ? 260 : 550;
-      let peerCursor = 0;
+        const rankNow = Date.now();
+        const peerRate = (p: PeerConnection) =>
+          p.completedBlocks / Math.max(0.5, (rankNow - p.connectedAt) / 1000);
+        const candidates = Array.from(this.peers.values())
+          .filter(
+            (p) =>
+              p.unchoked &&
+              !p.wire.destroyed &&
+              p.wire.peerPieces.get(pieceIndex) &&
+              p.inFlightBlocks < this.getPeerPipelineLimit(p),
+          )
+          .sort(
+            (a, b) =>
+              peerRate(b) - peerRate(a) ||
+              a.failCount - b.failCount ||
+              a.inFlightBlocks - b.inFlightBlocks,
+          );
 
-      for (let blockIdx = 0; blockIdx < numBlocks; blockIdx++) {
-        if (receivedBlocks[blockIdx]) continue;
-        const sentAt = inFlightSince.get(blockIdx);
-        const isHedge = sentAt !== undefined;
-        if (isHedge && now - sentAt < hedgeWaitMs) continue;
-
-        let peer: PeerConnection | null = null;
-        const prevAddr = lastPeerForBlock.get(blockIdx);
-        for (let tries = 0; tries < candidates.length; tries++) {
-          const p = candidates[(peerCursor + tries) % candidates.length];
-          if (p.inFlightBlocks >= this.getPeerPipelineLimit(p)) continue;
-          if (isHedge && candidates.length > 1 && p.addr === prevAddr) continue;
-          peer = p;
-          peerCursor = (peerCursor + tries + 1) % candidates.length;
-          break;
+        if (candidates.length === 0) {
+          if (Date.now() - startedAt > 4000) {
+            this.statusMessage = 'Waiting for unchoked seeders — searching DHT & trackers...';
+          }
+          if (Date.now() - startedAt > 2500 && Date.now() - this.lastReplenishAt > 6_000) {
+            this.lastReplenishAt = Date.now();
+            this.replenishSwarm();
+          }
+          if (!triedWebSeed && this.webSeeds.length > 0 && Date.now() - startedAt >= 1200) {
+            triedWebSeed = true;
+            const wsBuf = await this.fetchPieceFromWebSeeds(pieceIndex, pieceLen);
+            if (wsBuf) {
+              for (let i = 0; i < numBlocks; i++) {
+                if (!receivedBlocks[i]) {
+                  const s = i * BLOCK_SIZE;
+                  receivedBlocks[i] = wsBuf.subarray(s, Math.min(pieceLen, s + BLOCK_SIZE));
+                }
+              }
+              this.cacheVerifiedPiece(pieceIndex, wsBuf);
+              progress.completed = true;
+              notifyProgress();
+              this.scheduleLookahead(pieceIndex);
+              return wsBuf;
+            }
+          }
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              this.swarmWakeListeners.delete(finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 80);
+            this.swarmWakeListeners.add(finish);
+          });
+          continue;
         }
-        if (!peer) continue;
 
-        const chosenPeer = peer;
-        const offset = blockIdx * BLOCK_SIZE;
-        const len = Math.min(BLOCK_SIZE, pieceLen - offset);
-        chosenPeer.inFlightBlocks++;
-        inFlightSince.set(blockIdx, now);
-        lastPeerForBlock.set(blockIdx, chosenPeer.addr);
+        const now = Date.now();
+        const endgame = missingCount <= 16;
+        const hedgeWaitMs = endgame ? 180 : 420;
+        const reqTimeoutMs = candidates.length >= 2 ? 2200 : 3000;
+        let peerCursor = 0;
 
-        let settled = false;
-        const reqTimer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          chosenPeer.inFlightBlocks = Math.max(0, chosenPeer.inFlightBlocks - 1);
-          chosenPeer.failCount = Math.min(8, chosenPeer.failCount + 1);
-          inFlightSince.delete(blockIdx);
-          wakeDispatch();
-        }, 3000);
+        for (let blockIdx = 0; blockIdx < numBlocks; blockIdx++) {
+          if (receivedBlocks[blockIdx]) continue;
+          const sentAt = inFlightSince.get(blockIdx);
+          const isHedge = sentAt !== undefined;
+          if (isHedge && now - sentAt < hedgeWaitMs) continue;
 
-        chosenPeer.wire.request(pieceIndex, offset, len, (err, block) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(reqTimer);
-          chosenPeer.inFlightBlocks = Math.max(0, chosenPeer.inFlightBlocks - 1);
-          if (err || !block) {
+          let peer: PeerConnection | null = null;
+          const prevAddr = lastPeerForBlock.get(blockIdx);
+          for (let tries = 0; tries < candidates.length; tries++) {
+            const p = candidates[(peerCursor + tries) % candidates.length];
+            if (p.inFlightBlocks >= this.getPeerPipelineLimit(p)) continue;
+            if (isHedge && candidates.length > 1 && p.addr === prevAddr) continue;
+            peer = p;
+            peerCursor = (peerCursor + tries + 1) % candidates.length;
+            break;
+          }
+          if (!peer) continue;
+
+          const chosenPeer = peer;
+          const offset = blockIdx * BLOCK_SIZE;
+          const len = Math.min(BLOCK_SIZE, pieceLen - offset);
+          chosenPeer.inFlightBlocks++;
+          inFlightSince.set(blockIdx, now);
+          lastPeerForBlock.set(blockIdx, chosenPeer.addr);
+
+          let settled = false;
+          const reqTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            chosenPeer.inFlightBlocks = Math.max(0, chosenPeer.inFlightBlocks - 1);
             chosenPeer.failCount = Math.min(8, chosenPeer.failCount + 1);
             inFlightSince.delete(blockIdx);
             wakeDispatch();
-            return;
-          }
-          chosenPeer.failCount = 0;
-          chosenPeer.completedBlocks++;
-          chosenPeer.lastActivityAt = Date.now();
-          if (!receivedBlocks[blockIdx]) {
-            receivedBlocks[blockIdx] = Buffer.from(block);
-            this.bytesReceivedWindow += block.length;
-          }
-          inFlightSince.delete(blockIdx);
-          wakeDispatch();
+          }, reqTimeoutMs);
+
+          chosenPeer.wire.request(pieceIndex, offset, len, (err, block) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(reqTimer);
+            chosenPeer.inFlightBlocks = Math.max(0, chosenPeer.inFlightBlocks - 1);
+            if (err || !block) {
+              chosenPeer.failCount = Math.min(8, chosenPeer.failCount + 1);
+              inFlightSince.delete(blockIdx);
+              wakeDispatch();
+              return;
+            }
+            chosenPeer.failCount = 0;
+            chosenPeer.completedBlocks++;
+            chosenPeer.lastActivityAt = Date.now();
+            if (!receivedBlocks[blockIdx]) {
+              receivedBlocks[blockIdx] = Buffer.from(block);
+              this.bytesReceivedWindow += block.length;
+              notifyProgress();
+            }
+            inFlightSince.delete(blockIdx);
+            wakeDispatch();
+          });
+        }
+
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const listener = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            this.swarmWakeListeners.delete(listener);
+            if (wakeResolve === listener) {
+              wakeResolve = null;
+            }
+            resolve();
+          };
+          const timer = setTimeout(listener, 120);
+          wakeResolve = listener;
+          this.swarmWakeListeners.add(listener);
         });
       }
 
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const listener = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          this.swarmWakeListeners.delete(listener);
-          if (wakeResolve === listener) {
-            wakeResolve = null;
+      if (!triedWebSeed && this.webSeeds.length > 0) {
+        const wsBuf = await this.fetchPieceFromWebSeeds(pieceIndex, pieceLen);
+        if (wsBuf) {
+          for (let i = 0; i < numBlocks; i++) {
+            if (!receivedBlocks[i]) {
+              const s = i * BLOCK_SIZE;
+              receivedBlocks[i] = wsBuf.subarray(s, Math.min(pieceLen, s + BLOCK_SIZE));
+            }
           }
-          resolve();
-        };
-        const timer = setTimeout(listener, 10);
-        wakeResolve = listener;
-        this.swarmWakeListeners.add(listener);
-      });
-    }
-
-    if (!triedWebSeed && this.webSeeds.length > 0) {
-      const wsBuf = await this.fetchPieceFromWebSeeds(pieceIndex, pieceLen);
-      if (wsBuf) {
-        this.cacheVerifiedPiece(pieceIndex, wsBuf);
-        this.scheduleLookahead(pieceIndex);
-        return wsBuf;
+          this.cacheVerifiedPiece(pieceIndex, wsBuf);
+          progress.completed = true;
+          notifyProgress();
+          this.scheduleLookahead(pieceIndex);
+          return wsBuf;
+        }
       }
-    }
 
-    throw new Error(`Timed out fetching piece #${pieceIndex} from swarm peers`);
+      const timeoutErr = new Error(`Timed out fetching piece #${pieceIndex} from swarm peers`);
+      progress.failedError = timeoutErr;
+      notifyProgress();
+      throw timeoutErr;
+    } finally {
+      if (!progress.completed && !progress.failedError) {
+        progress.failedError = new Error(`Piece #${pieceIndex} download interrupted`);
+        notifyProgress();
+      }
+      this.activePieceProgress.delete(pieceIndex);
+    }
   }
 
   public async readByteRange(fileIndex: number, startByte: number, endByte: number): Promise<Buffer> {
@@ -1079,36 +1141,133 @@ class P2PTorrentSession {
     const firstPiece = Math.floor(absStart / this.pieceLength);
     const lastPiece = Math.floor(absEnd / this.pieceLength);
 
-    let currentPiece = firstPiece;
+    // Eagerly start lookahead pieces in parallel with the opening piece
+    this.seekCursorPiece = firstPiece;
+    if (lastPiece > firstPiece) {
+      this.scheduleLookahead(firstPiece);
+    }
+
     let cancelled = false;
+    let pumping = false;
+    let nextP = firstPiece;
+    let nextB = -1;
+    let cancelWait: (() => void) | null = null;
     const session = this;
 
     const stream = new Readable({
-      async read() {
-        if (cancelled || currentPiece > lastPiece) {
-          this.push(null);
-          return;
-        }
-        try {
-          const p = currentPiece++;
-          let pieceData: Buffer;
+      highWaterMark: 512 * 1024,
+      read() {
+        if (pumping || cancelled) return;
+        pumping = true;
+        void (async () => {
           try {
-            pieceData = await session.fetchPiece(p);
-          } catch {
-            if (cancelled) return;
-            pieceData = await session.fetchPiece(p);
+            while (nextP <= lastPiece && !cancelled) {
+              const p = nextP;
+              const pieceAbsStart = p * session.pieceLength;
+              const pieceLen = session.getExpectedPieceLength(p);
+              const sliceStart = Math.max(0, absStart - pieceAbsStart);
+              const sliceEnd = Math.min(pieceLen, absEnd - pieceAbsStart + 1);
+              if (sliceEnd <= sliceStart) {
+                nextP++;
+                nextB = -1;
+                continue;
+              }
+
+              // Fast path: already SHA-1 verified in RAM cache
+              const cached = session.verifiedCache.get(p);
+              if (cached) {
+                session.verifiedCache.delete(p);
+                session.verifiedCache.set(p, cached);
+                nextP++;
+                nextB = -1;
+                if (!stream.push(cached.subarray(sliceStart, sliceEnd))) {
+                  return;
+                }
+                continue;
+              }
+
+              // Progressive path: flush contiguous 16KB blocks as soon as they arrive
+              const fetchPromise = session.fetchPiece(p, p === firstPiece);
+              fetchPromise.catch(() => undefined);
+
+              const progress = session.activePieceProgress.get(p);
+              if (!progress) {
+                const pieceData = await fetchPromise;
+                if (cancelled) return;
+                nextP++;
+                nextB = -1;
+                if (!stream.push(pieceData.subarray(sliceStart, sliceEnd))) {
+                  return;
+                }
+                continue;
+              }
+
+              const startBlock = Math.floor(sliceStart / BLOCK_SIZE);
+              const endBlock = Math.floor((sliceEnd - 1) / BLOCK_SIZE);
+              const bStart = nextB >= startBlock ? nextB : startBlock;
+
+              for (let b = bStart; b <= endBlock; b++) {
+                if (cancelled) return;
+                while (!cancelled && !progress.receivedBlocks[b] && !progress.completed && !progress.failedError) {
+                  await new Promise<void>((resolve) => {
+                    const onUpdate = () => {
+                      progress.listeners.delete(onUpdate);
+                      if (cancelWait === onUpdate) cancelWait = null;
+                      resolve();
+                    };
+                    cancelWait = onUpdate;
+                    progress.listeners.add(onUpdate);
+                  });
+                }
+                if (cancelled) return;
+                if (progress.failedError && !progress.receivedBlocks[b]) {
+                  throw progress.failedError;
+                }
+                const blockBuf = progress.receivedBlocks[b];
+                if (!blockBuf) {
+                  const fallbackData = await fetchPromise;
+                  if (cancelled) return;
+                  const blockAbsStart = b * BLOCK_SIZE;
+                  const bSliceStart = Math.max(sliceStart, blockAbsStart) - blockAbsStart;
+                  const bSliceEnd = Math.min(sliceEnd, blockAbsStart + BLOCK_SIZE) - blockAbsStart;
+                  nextB = b + 1 <= endBlock ? b + 1 : -1;
+                  if (nextB === -1) nextP++;
+                  if (!stream.push(fallbackData.subarray(blockAbsStart + bSliceStart, blockAbsStart + bSliceEnd))) {
+                    return;
+                  }
+                  continue;
+                }
+
+                const blockAbsStart = b * BLOCK_SIZE;
+                const bSliceStart = Math.max(sliceStart, blockAbsStart) - blockAbsStart;
+                const bSliceEnd = Math.min(sliceEnd, blockAbsStart + blockBuf.length) - blockAbsStart;
+                nextB = b + 1 <= endBlock ? b + 1 : -1;
+                if (nextB === -1) nextP++;
+                if (bSliceEnd > bSliceStart) {
+                  if (b + 1 > progress.emittedUpTo) progress.emittedUpTo = b + 1;
+                  if (!stream.push(blockBuf.subarray(bSliceStart, bSliceEnd))) {
+                    return;
+                  }
+                }
+              }
+            }
+            if (!cancelled) stream.push(null);
+          } catch (err) {
+            if (!cancelled) {
+              stream.destroy(err instanceof Error ? err : new Error('Stream error'));
+            }
+          } finally {
+            pumping = false;
           }
-          if (cancelled) return;
-          const pieceAbsStart = p * session.pieceLength;
-          const sliceStart = Math.max(0, absStart - pieceAbsStart);
-          const sliceEnd = Math.min(pieceData.length, absEnd - pieceAbsStart + 1);
-          this.push(pieceData.subarray(sliceStart, sliceEnd));
-        } catch (err) {
-          this.destroy(err instanceof Error ? err : new Error('Stream error'));
-        }
+        })();
       },
       destroy(err, cb) {
         cancelled = true;
+        if (cancelWait) {
+          const fn = cancelWait;
+          cancelWait = null;
+          fn();
+        }
         cb(err);
       },
     });

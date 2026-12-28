@@ -655,7 +655,21 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
           files: TorrentFileItem[];
         };
         if (cancelled) return;
-        setP2pTelemetry(data.snapshot);
+        setP2pTelemetry((prev) => {
+          const next = data.snapshot;
+          if (
+            prev &&
+            prev.metadataReady === next.metadataReady &&
+            prev.connectedPeers === next.connectedPeers &&
+            prev.unchokedPeers === next.unchokedPeers &&
+            prev.downloadBps === next.downloadBps &&
+            prev.verifiedPiecesCount === next.verifiedPiecesCount &&
+            prev.statusMessage === next.statusMessage
+          ) {
+            return prev;
+          }
+          return next;
+        });
         if (data.snapshot.metadataReady && data.files.length > 0) {
           setLiveFiles((prev) => {
             if (prev.length === data.files.length && prev[0]?.directUrl) return prev;
@@ -672,7 +686,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     const loop = async () => {
       await poll();
       if (cancelled) return;
-      const delay = !p2pTelemetry?.metadataReady ? 150 : 1400;
+      const delay = !p2pTelemetry?.metadataReady ? 150 : 2200;
       activeTimer = setTimeout(() => void loop(), delay);
     };
 
