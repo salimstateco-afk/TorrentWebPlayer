@@ -25,7 +25,7 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
   activeTab,
   onSelectTab,
   queueCount,
@@ -108,12 +108,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Primary navigation">
-        {navItems.map((item) => {
+        {navItems.map((item, idx) => {
           const isActive = activeTab === item.id;
           return (
             <button
               key={item.id}
               type="button"
+              title={`${item.label} (Ctrl+${idx + 1})`}
               onClick={() => {
                 onSelectTab(item.id);
                 onCloseMobile();
@@ -193,4 +194,4 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
     </>
   );
-};
+});

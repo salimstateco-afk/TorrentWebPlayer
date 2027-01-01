@@ -1,0 +1,52 @@
+{
+  "name": "torrentwebplayer-desktop",
+  "productName": "TorrentWebPlayer",
+  "version": "1.0.0",
+  "description": "TorrentWebPlayer Windows Desktop Application (Developed by Slimani Salim)",
+  "author": "Slimani Salim",
+  "license": "MIT",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win nsis portable"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.slimanisalim.torrentwebplayer",
+    "productName": "TorrentWebPlayer",
+    "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "files": [
+      "main.cjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../public/favicon.ico",
+        "to": "favicon.ico"
+      }
+    ],
+    "win": {
+      "icon": "../public/favicon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "TorrentWebPlayer"
+    }
+  }
+}

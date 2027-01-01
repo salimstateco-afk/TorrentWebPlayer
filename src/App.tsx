@@ -1,13 +1,26 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Menu, Plus } from 'lucide-react';
+import { DesktopAppButton } from './components/DesktopAppButton';
 import { DiscoverView } from './components/DiscoverView';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
-import { OpenMagnetModal } from './components/OpenMagnetModal';
-import { PrivacyView } from './components/PrivacyView';
-import { QueueView } from './components/QueueView';
-import { RustEngineView } from './components/RustEngineView';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { Sidebar, type ActiveTab } from './components/Sidebar';
-import { StreamingPlayerView } from './components/StreamingPlayerView';
+
+const StreamingPlayerView = lazy(() =>
+  import('./components/StreamingPlayerView').then((m) => ({ default: m.StreamingPlayerView })),
+);
+const OpenMagnetModal = lazy(() =>
+  import('./components/OpenMagnetModal').then((m) => ({ default: m.OpenMagnetModal })),
+);
+const PrivacyView = lazy(() =>
+  import('./components/PrivacyView').then((m) => ({ default: m.PrivacyView })),
+);
+const QueueView = lazy(() =>
+  import('./components/QueueView').then((m) => ({ default: m.QueueView })),
+);
+const RustEngineView = lazy(() =>
+  import('./components/RustEngineView').then((m) => ({ default: m.RustEngineView })),
+);
 import type {
   MediaCategory,
   MediaRelease,
@@ -113,6 +126,7 @@ export default function App() {
   const [privacy, setPrivacy] = useState<PrivacySettings>(loadPrivacySettings);
 
   const mediaRef = useRef<HTMLVideoElement | null>(null);
+  const hasSearchedRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -188,7 +202,7 @@ export default function App() {
     [providers],
   );
 
-  // Debounced live multi-provider search
+  // Debounced live multi-provider search with stale-request cancellation
   useEffect(() => {
     if (isTunnelBlocked) {
       setReleases([]);
@@ -196,6 +210,15 @@ export default function App() {
       return;
     }
 
+    const isDefaultEmptyQuery =
+      !searchQuery.trim() && selectedCategory === 'all' && customFeeds.length === 0;
+    if (!hasSearchedRef.current && isDefaultEmptyQuery) {
+      hasSearchedRef.current = true;
+      return;
+    }
+    hasSearchedRef.current = true;
+
+    const controller = new AbortController();
     const timer = setTimeout(() => {
       void (async () => {
         setLoadingCatalog(true);
@@ -210,24 +233,33 @@ export default function App() {
             params.set('customFeeds', JSON.stringify(customFeeds));
           }
 
-          const res = await fetch(`/api/search?${params.toString()}`);
-          if (res.ok) {
+          const res = await fetch(`/api/search?${params.toString()}`, {
+            signal: controller.signal,
+          });
+          if (res.ok && !controller.signal.aborted) {
             const data = (await res.json()) as { items: MediaRelease[] };
             setReleases(data.items);
           }
+        } catch {
+          // Ignore aborted requests
         } finally {
-          setLoadingCatalog(false);
+          if (!controller.signal.aborted) {
+            setLoadingCatalog(false);
+          }
         }
       })();
-    }, 240);
+    }, 180);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [searchQuery, selectedCategory, isTunnelBlocked, enabledProviderIds, customFeeds]);
 
   // Background torrent piece & swarm simulation loop
   useEffect(() => {
     const interval = setInterval(() => {
-      if (isTunnelBlocked) return;
+      if (isTunnelBlocked || document.hidden) return;
 
       setQueue((prev) => {
         const hasSimulatable = prev.some(
@@ -281,7 +313,7 @@ export default function App() {
           };
         });
       });
-    }, 1100);
+    }, 2500);
 
     return () => clearInterval(interval);
   }, [isTunnelBlocked]);
@@ -290,7 +322,14 @@ export default function App() {
     const el = mediaRef.current;
     if (!el) return;
 
-    const onTime = () => setCurrentTime(el.currentTime);
+    let lastReportedTime = -1;
+    const onTime = () => {
+      const t = el.currentTime;
+      if (lastReportedTime < 0 || Math.abs(t - lastReportedTime) >= 0.25 || t === 0) {
+        lastReportedTime = t;
+        setCurrentTime(t);
+      }
+    };
     const onMeta = () => setDuration(el.duration || 0);
     const onPlay = () => setIsPlaying(true);
     const onPause = () => setIsPlaying(false);
@@ -492,8 +531,84 @@ export default function App() {
     [activeItemId],
   );
 
+  // Native desktop keyboard shortcuts
+  useEffect(() => {
+    const TAB_ORDER: ActiveTab[] = ['discover', 'player', 'queue', 'privacy', 'rust'];
+
+    const focusSearchInput = () => {
+      setTimeout(() => {
+        const input = document.querySelector<HTMLInputElement>(
+          'input[type="search"], input[placeholder*="Search"]',
+        );
+        input?.focus();
+        input?.select();
+      }, 40);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? '';
+      const isEditable =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+      const isInteractive = isEditable || tag === 'BUTTON' || tag === 'A';
+      const mod = e.ctrlKey || e.metaKey;
+
+      if (e.key === 'Escape') {
+        if (magnetModalOpen) {
+          setMagnetModalOpen(false);
+          e.preventDefault();
+        }
+        if (mobileMenuOpen) {
+          setMobileMenuOpen(false);
+          e.preventDefault();
+        }
+        return;
+      }
+
+      if (mod && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        setMagnetModalOpen(true);
+        return;
+      }
+
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setActiveTab('discover');
+        focusSearchInput();
+        return;
+      }
+
+      if (mod && !e.shiftKey && !e.altKey) {
+        const num = Number(e.key);
+        if (num >= 1 && num <= 5) {
+          e.preventDefault();
+          setActiveTab(TAB_ORDER[num - 1]);
+          return;
+        }
+      }
+
+      if (!mod && !e.altKey && e.key === '/' && !isEditable) {
+        e.preventDefault();
+        setActiveTab('discover');
+        focusSearchInput();
+        return;
+      }
+
+      if (!mod && !e.altKey && e.code === 'Space' && activeItemId && !isInteractive) {
+        e.preventDefault();
+        handleTogglePlay();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeItemId, handleTogglePlay, magnetModalOpen, mobileMenuOpen]);
+
   return (
-    <div className="min-h-screen bg-[#0B0E14] text-slate-100 flex">
+    <div className="h-screen overflow-hidden bg-[#0B0E14] text-slate-100 flex">
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -505,8 +620,8 @@ export default function App() {
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <div className="flex-1 min-w-0 flex flex-col min-h-screen">
-        <header className="sticky top-0 z-20 bg-[#0B0E14]/90 backdrop-blur-md border-b border-white/[0.08] px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+      <div className="flex-1 min-w-0 flex flex-col h-screen overflow-hidden">
+        <header className="shrink-0 z-20 bg-[#0B0E14] border-b border-white/[0.08] px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-6">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -523,21 +638,22 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setMagnetModalOpen(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Open Magnet / File</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <DesktopAppButton />
+            <button
+              type="button"
+              onClick={() => setMagnetModalOpen(true)}
+              title="Open Magnet or .torrent File (Ctrl+O)"
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Open Magnet / File</span>
+            </button>
+          </div>
         </header>
 
-        <main
-          className={`flex-1 px-4 sm:px-6 lg:px-8 pt-6 max-w-7xl w-full mx-auto ${
-            activeItem && activeTab !== 'player' ? 'pb-20' : ''
-          }`}
-        >
+        <main className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 lg:px-8 pt-5 pb-8">
+          <div className="max-w-7xl w-full mx-auto">
           {activeTab === 'discover' && (
             <DiscoverView
               releases={releases}
@@ -558,69 +674,93 @@ export default function App() {
             />
           )}
 
-          <div className={activeTab === 'player' ? 'block' : 'hidden'}>
-            <StreamingPlayerView
-              activeItem={activeItem}
-              isTunnelBlocked={isTunnelBlocked}
-              onOpenDiscover={() => setActiveTab('discover')}
-              onOpenPrivacy={() => setActiveTab('privacy')}
-              onSeekPieceWindow={handleSeekPieceWindow}
-              mediaRef={mediaRef}
-              isPlaying={isPlaying}
-              currentTime={currentTime}
-              duration={duration}
-              playbackRate={playbackRate}
-              volume={volume}
-              muted={muted}
-              onTogglePlay={handleTogglePlay}
-              onSeekToSeconds={handleSeekToSeconds}
-              onChangePlaybackRate={handleChangePlaybackRate}
-              onChangeVolume={handleChangeVolume}
-              onToggleMute={handleToggleMute}
-            />
-          </div>
+          {(activeItem || activeTab === 'player') && (
+            <div className={activeTab === 'player' ? 'block' : 'hidden'}>
+              <Suspense
+                fallback={
+                  <div className="py-16 text-center text-xs text-slate-500">
+                    Loading player...
+                  </div>
+                }
+              >
+                <StreamingPlayerView
+                  activeItem={activeItem}
+                  isTunnelBlocked={isTunnelBlocked}
+                  onOpenDiscover={() => setActiveTab('discover')}
+                  onOpenPrivacy={() => setActiveTab('privacy')}
+                  onSeekPieceWindow={handleSeekPieceWindow}
+                  mediaRef={mediaRef}
+                  isPlaying={isPlaying}
+                  currentTime={currentTime}
+                  duration={duration}
+                  playbackRate={playbackRate}
+                  volume={volume}
+                  muted={muted}
+                  onTogglePlay={handleTogglePlay}
+                  onSeekToSeconds={handleSeekToSeconds}
+                  onChangePlaybackRate={handleChangePlaybackRate}
+                  onChangeVolume={handleChangeVolume}
+                  onToggleMute={handleToggleMute}
+                />
+              </Suspense>
+            </div>
+          )}
 
           {activeTab === 'queue' && (
-            <QueueView
-              items={queue}
-              activeItemId={activeItemId}
-              isTunnelBlocked={isTunnelBlocked}
-              onStreamItem={(item) => launchRelease(item.release, true)}
-              onTogglePause={handleTogglePauseQueue}
-              onRemoveItem={handleRemoveQueueItem}
-              onOpenDiscover={() => setActiveTab('discover')}
-            />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-slate-500">Loading queue...</div>}>
+              <QueueView
+                items={queue}
+                activeItemId={activeItemId}
+                isTunnelBlocked={isTunnelBlocked}
+                onStreamItem={(item) => launchRelease(item.release, true)}
+                onTogglePause={handleTogglePauseQueue}
+                onRemoveItem={handleRemoveQueueItem}
+                onOpenDiscover={() => setActiveTab('discover')}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'privacy' && (
-            <PrivacyView
-              settings={privacy}
-              isTunnelBlocked={isTunnelBlocked}
-              onChange={setPrivacy}
-            />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-slate-500">Loading privacy guard...</div>}>
+              <PrivacyView
+                settings={privacy}
+                isTunnelBlocked={isTunnelBlocked}
+                onChange={setPrivacy}
+              />
+            </Suspense>
           )}
 
-          {activeTab === 'rust' && <RustEngineView />}
+          {activeTab === 'rust' && (
+            <Suspense fallback={<div className="py-12 text-center text-xs text-slate-500">Loading Rust core...</div>}>
+              <RustEngineView />
+            </Suspense>
+          )}
+          </div>
         </main>
+
+        {activeItem && activeTab !== 'player' && (
+          <MiniPlayerBar
+            item={activeItem}
+            isPlaying={isPlaying}
+            currentTime={currentTime}
+            duration={duration}
+            isTunnelBlocked={isTunnelBlocked}
+            onTogglePlay={handleTogglePlay}
+            onOpenPlayer={() => setActiveTab('player')}
+          />
+        )}
       </div>
 
-      {activeItem && activeTab !== 'player' && (
-        <MiniPlayerBar
-          item={activeItem}
-          isPlaying={isPlaying}
-          currentTime={currentTime}
-          duration={duration}
-          isTunnelBlocked={isTunnelBlocked}
-          onTogglePlay={handleTogglePlay}
-          onOpenPlayer={() => setActiveTab('player')}
-        />
+      {magnetModalOpen && (
+        <Suspense fallback={null}>
+          <OpenMagnetModal
+            open={magnetModalOpen}
+            onClose={() => setMagnetModalOpen(false)}
+            onLaunchRelease={launchRelease}
+          />
+        </Suspense>
       )}
-
-      <OpenMagnetModal
-        open={magnetModalOpen}
-        onClose={() => setMagnetModalOpen(false)}
-        onLaunchRelease={launchRelease}
-      />
+      <OfflineIndicator />
     </div>
   );
 }

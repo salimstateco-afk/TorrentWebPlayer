@@ -25,6 +25,7 @@ import {
   Upload,
   Volume2,
   VolumeX,
+  Wifi,
   X,
 } from 'lucide-react';
 import {
@@ -421,6 +422,59 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
   const [hexPreview, setHexPreview] = useState<string>('');
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [transcodeFallbackSrc, setTranscodeFallbackSrc] = useState<string | null>(null);
+  const [transcodeBaseTime, setTranscodeBaseTime] = useState<number>(0);
+  const [isWeakNet, setIsWeakNet] = useState<boolean>(() => {
+    if (typeof navigator === 'undefined') return false;
+    const conn = (
+      navigator as Navigator & {
+        connection?: { saveData?: boolean; effectiveType?: string; downlink?: number };
+      }
+    ).connection;
+    if (!conn) return false;
+    if (conn.saveData) return true;
+    if (conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g' || conn.effectiveType === '3g') {
+      return true;
+    }
+    return typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.8;
+  });
+  const [streamQuality, setStreamQuality] = useState<'auto' | 'original' | 'uhd' | 'qhd' | 'fhd' | 'hd' | 'saver' | 'low'>(() => {
+    try {
+      const saved = localStorage.getItem('twp_stream_quality');
+      if (
+        saved === 'auto' ||
+        saved === 'original' ||
+        saved === 'uhd' ||
+        saved === 'qhd' ||
+        saved === 'fhd' ||
+        saved === 'hd' ||
+        saved === 'saver' ||
+        saved === 'low'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    if (typeof navigator !== 'undefined') {
+      const conn = (
+        navigator as Navigator & {
+          connection?: { saveData?: boolean; effectiveType?: string; downlink?: number };
+        }
+      ).connection;
+      if (
+        conn &&
+        (conn.saveData ||
+          conn.effectiveType === 'slow-2g' ||
+          conn.effectiveType === '2g' ||
+          conn.effectiveType === '3g' ||
+          (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.8))
+      ) {
+        return 'saver';
+      }
+    }
+    return 'auto';
+  });
   const [downloadingTorrent, setDownloadingTorrent] = useState(false);
 
   const [p2pTelemetry, setP2pTelemetry] = useState<{
@@ -440,10 +494,40 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
   const release = activeItem?.release ?? null;
 
   useEffect(() => {
-    if (currentTime > 0) {
-      lastGoodTimeRef.current = currentTime;
+    const conn = (
+      navigator as Navigator & {
+        connection?: EventTarget & { saveData?: boolean; effectiveType?: string; downlink?: number };
+      }
+    ).connection;
+    if (!conn || typeof conn.addEventListener !== 'function') return;
+    const onConnChange = () => {
+      const weak = Boolean(
+        conn.saveData ||
+          conn.effectiveType === 'slow-2g' ||
+          conn.effectiveType === '2g' ||
+          conn.effectiveType === '3g' ||
+          (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.8),
+      );
+      setIsWeakNet(weak);
+    };
+    conn.addEventListener('change', onConnChange);
+    return () => conn.removeEventListener('change', onConnChange);
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('twp_stream_quality', streamQuality);
+    } catch {
+      // Ignore storage failures
     }
-  }, [currentTime]);
+  }, [streamQuality]);
+
+  useEffect(() => {
+    const effective = transcodeFallbackSrc ? transcodeBaseTime + currentTime : currentTime;
+    if (effective > 0) {
+      lastGoodTimeRef.current = effective;
+    }
+  }, [currentTime, transcodeBaseTime, transcodeFallbackSrc]);
 
   useEffect(() => {
     const syncFs = () => {
@@ -534,6 +618,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     setSelectedNativeAudioIdx(0);
     setActiveFileIndex(0);
     setStreamError(null);
+    setTranscodeFallbackSrc(null);
     setIsBuffering(false);
     setTextPreview('');
     setHexPreview('');
@@ -684,9 +769,11 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
 
     let activeTimer: ReturnType<typeof setTimeout> | null = null;
     const loop = async () => {
-      await poll();
+      if (!document.hidden) {
+        await poll();
+      }
       if (cancelled) return;
-      const delay = !p2pTelemetry?.metadataReady ? 150 : 2200;
+      const delay = !p2pTelemetry?.metadataReady ? 600 : 3000;
       activeTimer = setTimeout(() => void loop(), delay);
     };
 
@@ -766,11 +853,70 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     return 'video';
   }, [release, selectedFile]);
 
-  const resolvedMediaSrc = useMemo(() => {
+  const rawMediaSrc = useMemo(() => {
     if (!release) return '';
     const candidate = selectedFile?.directUrl || release.streamUrl;
-    return resolveProxyUrl(candidate);
-  }, [release, selectedFile]);
+    const resolved = resolveProxyUrl(candidate);
+    if (
+      isWeakNet &&
+      streamQuality === 'auto' &&
+      /^\/api\/p2p\/stream\//i.test(resolved) &&
+      !resolved.includes('low=1')
+    ) {
+      return `${resolved}${resolved.includes('?') ? '&' : '?'}low=1`;
+    }
+    return resolved;
+  }, [release, selectedFile, isWeakNet, streamQuality]);
+
+  const p2pStreamIds = useMemo(() => {
+    const m = rawMediaSrc.match(/\/api\/p2p\/(?:stream|read)\/([a-f0-9]+)\/(\d+)/i);
+    return m ? { hash: m[1], idx: m[2] } : null;
+  }, [rawMediaSrc]);
+
+  const buildTranscodeUrl = useCallback(
+    (quality: 'auto' | 'original' | 'uhd' | 'qhd' | 'fhd' | 'hd' | 'saver' | 'low', startSecs = 0) => {
+      if (!p2pStreamIds) return null;
+      const params = new URLSearchParams();
+      params.set('q', quality);
+      if (startSecs > 0.5) params.set('t', startSecs.toFixed(1));
+      return `/api/p2p/transcode/${p2pStreamIds.hash}/${p2pStreamIds.idx}?${params.toString()}`;
+    },
+    [p2pStreamIds],
+  );
+
+  const resolvedMediaSrc = transcodeFallbackSrc || rawMediaSrc;
+  const isTranscodedStream = Boolean(transcodeFallbackSrc);
+  const effectiveCurrentTime = isTranscodedStream ? transcodeBaseTime + currentTime : currentTime;
+
+  const lastMediaKeyRef = useRef<string>('');
+  useEffect(() => {
+    const mediaKey = `${release?.id ?? ''}:${activeFileIndex}`;
+    const isNewMedia = lastMediaKeyRef.current !== mediaKey;
+    if (isNewMedia) {
+      lastMediaKeyRef.current = mediaKey;
+      lastGoodTimeRef.current = 0;
+    }
+    if (
+      activePreviewKind === 'video' &&
+      release?.isP2PSession &&
+      p2pStreamIds &&
+      streamQuality !== 'auto' &&
+      streamQuality !== 'original'
+    ) {
+      const startAt = isNewMedia ? 0 : lastGoodTimeRef.current;
+      const nextUrl = buildTranscodeUrl(streamQuality, startAt);
+      if (nextUrl) {
+        setStreamError(null);
+        setIsBuffering(true);
+        pendingAutoPlayRef.current = true;
+        setTranscodeBaseTime(startAt > 0.5 ? startAt : 0);
+        setTranscodeFallbackSrc(nextUrl);
+      }
+      return;
+    }
+    setTranscodeBaseTime(0);
+    setTranscodeFallbackSrc(null);
+  }, [activeFileIndex, release?.id, release?.isP2PSession, activePreviewKind, p2pStreamIds?.hash, p2pStreamIds?.idx, streamQuality]);
 
   useEffect(() => {
     setHexPreview('');
@@ -845,12 +991,12 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
 
   const activeCueText = useMemo(() => {
     if (!activeSubtitleTrack) return '';
-    const t = currentTime - subtitleOffsetSecs;
+    const t = effectiveCurrentTime - subtitleOffsetSecs;
     const match = activeSubtitleTrack.cues.find(
       (cue) => t >= cue.startSecs && t <= cue.endSecs,
     );
     return match?.text ?? '';
-  }, [activeSubtitleTrack, currentTime, subtitleOffsetSecs]);
+  }, [activeSubtitleTrack, effectiveCurrentTime, subtitleOffsetSecs]);
 
   const activeAudioTrack: AudioTrack | undefined = useMemo(
     () => release?.audioTracks.find((t) => t.id === selectedAudioId) ?? release?.audioTracks[0],
@@ -1200,8 +1346,21 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     const loadTranscodedAt = (targetSecs: number) => {
       const clamped = Math.max(0, targetSecs);
       const sep = activeDubTrack.src.includes('?') ? '&' : '?';
-      const nextUrl =
-        clamped > 0.2 ? `${activeDubTrack.src}${sep}t=${clamped.toFixed(2)}` : activeDubTrack.src;
+      const dubQ =
+        streamQuality === 'low' ||
+        streamQuality === 'saver' ||
+        streamQuality === 'fhd' ||
+        streamQuality === 'qhd' ||
+        streamQuality === 'uhd' ||
+        streamQuality === 'original'
+          ? streamQuality
+          : isWeakNet
+            ? 'saver'
+            : '';
+      const qParts: string[] = [];
+      if (clamped > 0.2) qParts.push(`t=${clamped.toFixed(2)}`);
+      if (dubQ && !activeDubTrack.src.includes('q=')) qParts.push(`q=${dubQ}`);
+      const nextUrl = qParts.length > 0 ? `${activeDubTrack.src}${sep}${qParts.join('&')}` : activeDubTrack.src;
       dubBaseTimeRef.current = clamped;
       dubLastTranscodeSeekRef.current = Date.now();
       dubTranscodeReadyRef.current = false;
@@ -1213,7 +1372,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     };
 
     // Initial load: start directly at the current video position in a single request
-    const initialTarget = Math.max(0, videoEl.currentTime + dubOffsetSecs);
+    const initialTarget = Math.max(0, transcodeBaseTime + videoEl.currentTime + dubOffsetSecs);
     if (activeDubTrack.transcoded) {
       const expectedPrefix = activeDubTrack.src;
       if (!dubLoadedSrcRef.current.startsWith(expectedPrefix)) {
@@ -1230,7 +1389,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     }
 
     const syncPositionAndState = (forceSeek = false) => {
-      const target = videoEl.currentTime + dubOffsetSecs;
+      const target = transcodeBaseTime + videoEl.currentTime + dubOffsetSecs;
       if (audioEl.playbackRate !== videoEl.playbackRate) {
         audioEl.playbackRate = videoEl.playbackRate;
       }
@@ -1374,12 +1533,12 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
       audioEl.removeEventListener('canplay', onAudioReady);
       audioEl.removeEventListener('playing', onAudioReady);
     };
-  }, [activeDubTrack, activePreviewKind, dubOffsetSecs, mediaRef]);
+  }, [activeDubTrack, activePreviewKind, dubOffsetSecs, mediaRef, transcodeBaseTime, streamQuality, isWeakNet]);
 
   // Auto-detect embedded multi-language audio tracks in the currently playing P2P video
   useEffect(() => {
-    if (activePreviewKind !== 'video' || !resolvedMediaSrc || duration <= 0) return;
-    const match = resolvedMediaSrc.match(/\/api\/p2p\/stream\/([a-f0-9]+)\/(\d+)/i);
+    if (activePreviewKind !== 'video' || !rawMediaSrc || duration <= 0) return;
+    const match = rawMediaSrc.match(/\/api\/p2p\/stream\/([a-f0-9]+)\/(\d+)/i);
     if (!match) return;
     const [, hash, idxStr] = match;
     const key = `${hash}/${idxStr}`;
@@ -1417,7 +1576,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
         },
       )
       .catch(() => undefined);
-  }, [activePreviewKind, resolvedMediaSrc, duration]);
+  }, [activePreviewKind, rawMediaSrc, duration]);
 
   const handleSearchOnlineSubtitles = async (overrideLang?: string) => {
     if (!release || isTunnelBlocked) return;
@@ -1466,30 +1625,37 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
     }
   };
 
-  const handleScrub = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const nextTime = Number(e.target.value);
-    onSeekToSeconds(nextTime);
-    if (activeItem && duration > 0) {
-      onSeekPieceWindow(activeItem.id, Math.min(1, Math.max(0, nextTime / duration)));
+  const seekMediaTo = (targetSecs: number) => {
+    const total = duration || release?.durationSecs || 600;
+    const clamped = Math.max(0, Math.min(total, targetSecs));
+    if (isTranscodedStream && p2pStreamIds) {
+      const nextUrl = buildTranscodeUrl(streamQuality, clamped);
+      if (nextUrl) {
+        setIsBuffering(true);
+        setStreamError(null);
+        pendingAutoPlayRef.current = true;
+        setTranscodeBaseTime(clamped);
+        setTranscodeFallbackSrc(nextUrl);
+      }
+    } else {
+      onSeekToSeconds(clamped);
+    }
+    if (activeItem && total > 0) {
+      onSeekPieceWindow(activeItem.id, Math.min(1, Math.max(0, clamped / total)));
     }
   };
 
+  const handleScrub = (e: React.ChangeEvent<HTMLInputElement>) => {
+    seekMediaTo(Number(e.target.value));
+  };
+
   const jumpBySeconds = (delta: number) => {
-    const target = Math.max(0, Math.min(duration || release?.durationSecs || 600, currentTime + delta));
-    onSeekToSeconds(target);
-    if (activeItem && (duration || release?.durationSecs)) {
-      const total = duration || release?.durationSecs || 1;
-      onSeekPieceWindow(activeItem.id, Math.min(1, Math.max(0, target / total)));
-    }
+    seekMediaTo(effectiveCurrentTime + delta);
   };
 
   const jumpToPercent = (pct: number) => {
     const total = duration || release?.durationSecs || 600;
-    const target = total * pct;
-    onSeekToSeconds(target);
-    if (activeItem) {
-      onSeekPieceWindow(activeItem.id, pct);
-    }
+    seekMediaTo(total * pct);
   };
 
   const revealFsControls = () => {
@@ -1701,7 +1867,22 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
               const mediaErrCode = mediaRef.current?.error?.code ?? 0;
               const filePath = selectedFile?.path ?? release?.title ?? '';
 
+              const tryTranscodeFallback = (): boolean => {
+                if (transcodeFallbackSrc || !release?.isP2PSession || activePreviewKind !== 'video') {
+                  return false;
+                }
+                const tcUrl = buildTranscodeUrl(streamQuality === 'auto' && isWeakNet ? 'saver' : streamQuality, 0);
+                if (!tcUrl) return false;
+                setStreamError(null);
+                setIsBuffering(true);
+                pendingAutoPlayRef.current = true;
+                setTranscodeBaseTime(0);
+                setTranscodeFallbackSrc(tcUrl);
+                return true;
+              };
+
               if (isLikelyUnsupportedCodec(filePath)) {
+                if (tryTranscodeFallback()) return;
                 setIsBuffering(false);
                 setStreamError(
                   'Browser cannot natively decode this video/audio format (e.g. MKV / x265 HEVC / 10-bit / AC-3). Choose an H.264 MP4 file, open the stream URL in VLC / MPV, or download it.',
@@ -1756,9 +1937,10 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                   sessionHealthy &&
                   ((unchokedPeers ?? 0) > 0 || (verifiedPieces ?? 0) > 0)
                 ) {
+                  if (tryTranscodeFallback()) return;
                   setIsBuffering(false);
                   setStreamError(
-                    'Browser cannot natively decode this video/audio format (e.g. HEVC / x265 / AC-3 / DTS inside MP4). Choose an H.264 MP4 release, open the stream URL in VLC / MPV, or download it.',
+                    'Unable to decode or transcode this video format in the browser. Open the stream URL in VLC / MPV, or download it.',
                   );
                   return;
                 }
@@ -1855,7 +2037,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
           />
 
           {activeDubTrack && activePreviewKind === 'video' && (dubBuffering || dubError) && (
-            <div className="absolute top-4 right-4 z-30 max-w-xs px-3 py-1.5 rounded-lg bg-[#0B0E14]/90 backdrop-blur border border-white/[0.12] text-[11px] flex items-center gap-2 shadow-lg">
+            <div className="absolute top-4 right-4 z-30 max-w-xs px-3 py-1.5 rounded-lg bg-[#0B0E14]/95 border border-white/[0.12] text-[11px] flex items-center gap-2 shadow-lg">
               {dubError ? (
                 <>
                   <span className="text-red-300 leading-snug">{dubError}</span>
@@ -1911,7 +2093,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
               <button
                 type="button"
                 onClick={toggleFullscreen}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white/10 hover:bg-white/20 text-white rounded-lg border border-white/15 backdrop-blur-sm shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B0E14]/85 hover:bg-[#171E2C] text-white rounded-lg border border-white/15 shrink-0"
                 title="Exit Fullscreen (F)"
               >
                 <Minimize2 className="w-4 h-4" />
@@ -1922,7 +2104,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
 
           {isBuffering && isMediaTransportActive && !streamError && (
             <div
-              className={`absolute right-4 z-30 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/75 border border-white/15 text-xs text-amber-300 backdrop-blur-sm pointer-events-none ${
+              className={`absolute right-4 z-30 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/85 border border-white/15 text-xs text-amber-300 pointer-events-none ${
                 isFullscreen ? 'top-20' : 'top-4'
               }`}
             >
@@ -2191,14 +2373,14 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
           >
             <div className="flex items-center gap-3">
               <span className="text-xs font-mono tabular-nums text-slate-300 w-14 text-right shrink-0">
-                {formatDuration(currentTime)}
+                {formatDuration(effectiveCurrentTime)}
               </span>
               <input
                 type="range"
                 min={0}
                 max={effectiveDuration}
                 step={0.5}
-                value={Math.min(currentTime, effectiveDuration)}
+                value={Math.min(effectiveCurrentTime, effectiveDuration)}
                 onChange={handleScrub}
                 aria-label="Seek media timeline"
                 className="flex-1 accent-amber-500 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
@@ -2300,6 +2482,56 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                   ))}
                 </select>
 
+                {activePreviewKind === 'video' && p2pStreamIds && (
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                      streamQuality === 'low' || streamQuality === 'saver'
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : streamQuality === 'uhd' || streamQuality === 'qhd' || streamQuality === 'fhd' || streamQuality === 'original'
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          : 'bg-[#0B0E14] border-white/[0.1] text-slate-300'
+                    }`}
+                    title="Stream quality — from 360p Lite to 4K UHD & Original"
+                  >
+                    <Wifi className="w-3.5 h-3.5 shrink-0" />
+                    <select
+                      value={streamQuality}
+                      onChange={(e) =>
+                        setStreamQuality(
+                          e.target.value as 'auto' | 'original' | 'uhd' | 'qhd' | 'fhd' | 'hd' | 'saver' | 'low',
+                        )
+                      }
+                      aria-label="Stream quality"
+                      className="bg-transparent text-xs font-medium focus:outline-none cursor-pointer"
+                    >
+                      <option value="auto" className="bg-[#0B0E14] text-slate-200">
+                        {isWeakNet ? 'Auto (Low)' : 'Auto'}
+                      </option>
+                      <option value="original" className="bg-[#0B0E14] text-slate-200">
+                        Original
+                      </option>
+                      <option value="uhd" className="bg-[#0B0E14] text-slate-200">
+                        4K UHD
+                      </option>
+                      <option value="qhd" className="bg-[#0B0E14] text-slate-200">
+                        2K 1440p
+                      </option>
+                      <option value="fhd" className="bg-[#0B0E14] text-slate-200">
+                        1080p FHD
+                      </option>
+                      <option value="hd" className="bg-[#0B0E14] text-slate-200">
+                        720p HD
+                      </option>
+                      <option value="saver" className="bg-[#0B0E14] text-slate-200">
+                        480p Saver
+                      </option>
+                      <option value="low" className="bg-[#0B0E14] text-slate-200">
+                        360p Lite
+                      </option>
+                    </select>
+                  </label>
+                )}
+
                 {activePreviewKind === 'video' && (
                   <div className="relative">
                     <button
@@ -2326,7 +2558,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                     </button>
 
                     {dubMenuOpen && (
-                      <div className="absolute right-0 bottom-full mb-3 w-80 max-h-[26rem] overflow-y-auto rounded-xl bg-[#0F141E]/95 border border-white/[0.14] shadow-2xl p-3.5 space-y-3 backdrop-blur-md z-40">
+                      <div className="absolute right-0 bottom-full mb-3 w-80 max-h-[26rem] overflow-y-auto rounded-xl bg-[#0F141E] border border-white/[0.14] shadow-2xl p-3.5 space-y-3 z-40">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
                             <Headphones className="w-3.5 h-3.5 text-amber-400" />
@@ -2610,7 +2842,7 @@ export const StreamingPlayerView: React.FC<StreamingPlayerViewProps> = ({
                   </button>
 
                   {ccMenuOpen && (
-                    <div className="absolute right-0 bottom-full mb-3 w-88 max-h-[28rem] overflow-y-auto rounded-xl bg-[#0F141E]/95 border border-white/[0.14] shadow-2xl p-3.5 space-y-3 backdrop-blur-md z-40">
+                    <div className="absolute right-0 bottom-full mb-3 w-88 max-h-[28rem] overflow-y-auto rounded-xl bg-[#0F141E] border border-white/[0.14] shadow-2xl p-3.5 space-y-3 z-40">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
                           <Captions className="w-3.5 h-3.5 text-amber-400" />

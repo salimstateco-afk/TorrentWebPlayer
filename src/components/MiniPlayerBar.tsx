@@ -26,7 +26,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = ({
   const pct = Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100));
 
   return (
-    <div className="fixed bottom-0 left-0 right-0 lg:left-[248px] z-30 bg-[#111622] border-t border-white/[0.1] px-4 py-2.5">
+    <div className="shrink-0 z-30 bg-[#111622] border-t border-white/[0.1] px-4 py-2.5">
       <div className="max-w-6xl mx-auto flex items-center justify-between gap-4">
         <button
           type="button"

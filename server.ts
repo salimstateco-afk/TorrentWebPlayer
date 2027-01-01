@@ -1,3 +1,4 @@
+import compression from 'compression';
 import express from 'express';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -15,6 +16,7 @@ import {
   searchYtsMovies,
 } from './server/indexers.ts';
 import { p2pEngine } from './server/p2pEngine.ts';
+import { createWindowsDesktopZip } from './server/windowsPackage.ts';
 import type {
   MediaCategory,
   MediaRelease,
@@ -25,7 +27,40 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = 3000;
-const searchCache = new Map<string, { expiresAt: number; payload: unknown }>();
+class LruTtlCache<T> {
+  private map = new Map<string, { expiresAt: number; value: T }>();
+  constructor(
+    private readonly maxEntries: number,
+    private readonly defaultTtlMs: number,
+  ) {}
+
+  get(key: string): T | undefined {
+    const entry = this.map.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.map.delete(key);
+      return undefined;
+    }
+    this.map.delete(key);
+    this.map.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: T, ttlMs = this.defaultTtlMs): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.maxEntries) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
+    this.map.set(key, { expiresAt: Date.now() + ttlMs, value });
+  }
+}
+
+const searchCache = new LruTtlCache<unknown>(160, 180_000);
+const releaseFilesCache = new LruTtlCache<unknown>(200, 600_000);
+const subtitlesCache = new LruTtlCache<unknown>(120, 300_000);
+const dubbingCache = new LruTtlCache<unknown>(120, 300_000);
 
 function isAllowedStreamHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
@@ -221,11 +256,34 @@ async function createApp() {
   const app = express();
   app.use(express.json({ limit: '12mb' }));
 
+  // Full streaming gzip compression for HTML, JS, TSX, CSS, JSON, SVG, manifest
+  // (skips binary audio/video streams and ZIP downloads so streaming has zero buffering)
+  app.use(
+    compression({
+      level: 6,
+      threshold: 1024,
+      filter: (req, res) => {
+        if (
+          req.path.startsWith('/api/p2p/stream') ||
+          req.path.startsWith('/api/p2p/audio') ||
+          req.path.startsWith('/api/p2p/transcode') ||
+          req.path.startsWith('/api/stream') ||
+          req.path.startsWith('/api/download/')
+        ) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    }),
+  );
+
   app.get('/api/providers', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=300');
     res.json({ providers: DEFAULT_PROVIDERS });
   });
 
   app.get('/api/catalog', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=300');
     res.json({ items: OPEN_CATALOG });
   });
 
@@ -341,11 +399,13 @@ async function createApp() {
       const [sRaw, eRaw] = range.replace(/bytes=/, '').split('-');
       start = sRaw ? parseInt(sRaw, 10) : 0;
       const isUnboundedInternal = req.query.full === '1';
+      const isLowBandwidth = req.query.low === '1';
+      const defaultChunkBytes = isLowBandwidth ? 2_097_152 : 8_388_608;
       end = eRaw
         ? Math.min(parseInt(eRaw, 10), total - 1)
         : isUnboundedInternal
           ? total - 1
-          : Math.min(start + 8_388_608 - 1, total - 1);
+          : Math.min(start + defaultChunkBytes - 1, total - 1);
       if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
         res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return;
@@ -572,23 +632,35 @@ async function createApp() {
       }
     });
 
+    const rawQuality = typeof req.query.q === 'string' ? req.query.q.toLowerCase() : 'auto';
+    const audioBitrate =
+      rawQuality === 'low'
+        ? '48k'
+        : rawQuality === 'saver'
+          ? '64k'
+          : rawQuality === 'fhd' || rawQuality === 'qhd' || rawQuality === 'uhd' || rawQuality === 'original'
+            ? '192k'
+            : '128k';
+    const audioChannels = rawQuality === 'low' ? '1' : '2';
+    const audioSampleRate = rawQuality === 'low' ? '22050' : '44100';
+
     const runTranscode = (trackIdx: number, allowFallbackToZero: boolean) => {
       const args = [
         '-hide_banner',
         '-loglevel', 'error',
         '-rw_timeout', '20000000',
         ...(startSec > 0.2 ? ['-ss', startSec.toFixed(2)] : []),
-        '-probesize', '5000000',
-        '-analyzeduration', '5000000',
+        '-probesize', '2000000',
+        '-analyzeduration', '2000000',
         '-i', sourceUrl,
         '-map', `0:a:${trackIdx}`,
         '-vn',
         '-sn',
         '-dn',
         '-c:a', 'libmp3lame',
-        '-b:a', '128k',
-        '-ac', '2',
-        '-ar', '44100',
+        '-b:a', audioBitrate,
+        '-ac', audioChannels,
+        '-ar', audioSampleRate,
         '-write_xing', '0',
         '-id3v2_version', '0',
         '-flush_packets', '1',
@@ -661,9 +733,326 @@ async function createApp() {
     runTranscode(audioTrackIdx, audioTrackIdx > 0);
   });
 
+  // Live H.264 + AAC fragmented-MP4 transmux/transcode for non-browser codecs (MKV/AVI/HEVC/x265/10-bit/AC-3/DTS)
+  app.get('/api/p2p/transcode/:infoHash/:fileIndex', async (req, res) => {
+    const session = p2pEngine.getSession(req.params.infoHash);
+    if (!session) {
+      res.status(404).json({ error: 'P2P session not active', code: 'SESSION_MISSING' });
+      return;
+    }
+    if (!session.metadataReady) {
+      await session.waitForMetadata(12_000);
+      if (res.writableEnded || res.destroyed) return;
+      if (!session.metadataReady) {
+        res.status(504).json({ error: 'Torrent metadata timed out waiting for peers', code: 'METADATA_TIMEOUT' });
+        return;
+      }
+    }
+
+    const fileIdx = Number(req.params.fileIndex);
+    const file = Number.isInteger(fileIdx) && fileIdx >= 0 ? session.files[fileIdx] : undefined;
+    if (!file) {
+      res.status(404).json({ error: 'File index not found' });
+      return;
+    }
+
+    const rawStart = Number(req.query.t);
+    const startSec = Number.isFinite(rawStart) && rawStart > 0 ? Math.min(86_400, rawStart) : 0;
+    const sourceUrl = `http://127.0.0.1:${PORT}/api/p2p/stream/${session.infoHash}/${fileIdx}?full=1`;
+
+    let closed = false;
+    let activeProc: ReturnType<typeof spawn> | null = null;
+    res.on('close', () => {
+      closed = true;
+      if (activeProc && !activeProc.killed) {
+        activeProc.kill('SIGKILL');
+      }
+    });
+
+    const rawQuality = typeof req.query.q === 'string' ? req.query.q.toLowerCase() : 'auto';
+    const qualityProfile =
+      rawQuality === 'low' ||
+      rawQuality === 'saver' ||
+      rawQuality === 'hd' ||
+      rawQuality === 'fhd' ||
+      rawQuality === 'qhd' ||
+      rawQuality === 'uhd' ||
+      rawQuality === 'original'
+        ? rawQuality
+        : 'auto';
+    // Skip ffprobe on Data Saver modes (low/saver) so playback starts up to 4s faster
+    const forceReencode = qualityProfile === 'low' || qualityProfile === 'saver';
+
+    const profileConfig =
+      qualityProfile === 'low'
+        ? {
+            videoArgs: [
+              '-c:v', 'libx264',
+              '-preset', 'ultrafast',
+              '-tune', 'zerolatency',
+              '-b:v', '280k',
+              '-maxrate', '360k',
+              '-bufsize', '720k',
+              '-pix_fmt', 'yuv420p',
+              '-vf', "scale='min(640,iw)':-2",
+              '-g', '48',
+              '-sc_threshold', '0',
+            ],
+            audioArgs: ['-c:a', 'aac', '-b:a', '48k', '-ac', '1', '-ar', '22050'],
+          }
+        : qualityProfile === 'saver'
+          ? {
+              videoArgs: [
+                '-c:v', 'libx264',
+                '-preset', 'ultrafast',
+                '-tune', 'zerolatency',
+                '-b:v', '550k',
+                '-maxrate', '700k',
+                '-bufsize', '1400k',
+                '-pix_fmt', 'yuv420p',
+                '-vf', "scale='min(854,iw)':-2",
+                '-g', '48',
+                '-sc_threshold', '0',
+              ],
+              audioArgs: ['-c:a', 'aac', '-b:a', '64k', '-ac', '2', '-ar', '44100'],
+            }
+          : qualityProfile === 'fhd'
+            ? {
+                videoArgs: [
+                  '-c:v', 'libx264',
+                  '-preset', 'ultrafast',
+                  '-tune', 'zerolatency',
+                  '-crf', '21',
+                  '-maxrate', '4500k',
+                  '-bufsize', '9000k',
+                  '-pix_fmt', 'yuv420p',
+                  '-vf', "scale='min(1920,iw)':-2",
+                  '-g', '48',
+                ],
+                audioArgs: ['-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-ar', '48000'],
+              }
+            : qualityProfile === 'qhd'
+              ? {
+                  videoArgs: [
+                    '-c:v', 'libx264',
+                    '-preset', 'ultrafast',
+                    '-tune', 'zerolatency',
+                    '-crf', '20',
+                    '-maxrate', '8000k',
+                    '-bufsize', '16000k',
+                    '-pix_fmt', 'yuv420p',
+                    '-vf', "scale='min(2560,iw)':-2",
+                    '-g', '48',
+                  ],
+                  audioArgs: ['-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'],
+                }
+              : qualityProfile === 'uhd'
+                ? {
+                    videoArgs: [
+                      '-c:v', 'libx264',
+                      '-preset', 'ultrafast',
+                      '-tune', 'zerolatency',
+                      '-crf', '19',
+                      '-maxrate', '16000k',
+                      '-bufsize', '32000k',
+                      '-pix_fmt', 'yuv420p',
+                      '-vf', "scale='min(3840,iw)':-2",
+                      '-g', '48',
+                    ],
+                    audioArgs: ['-c:a', 'aac', '-b:a', '256k', '-ac', '2', '-ar', '48000'],
+                  }
+                : qualityProfile === 'original'
+                  ? {
+                      videoArgs: [
+                        '-c:v', 'libx264',
+                        '-preset', 'ultrafast',
+                        '-tune', 'zerolatency',
+                        '-crf', '18',
+                        '-pix_fmt', 'yuv420p',
+                        '-g', '48',
+                      ],
+                      audioArgs: ['-c:a', 'aac', '-b:a', '256k', '-ac', '2', '-ar', '48000'],
+                    }
+                  : {
+                      videoArgs: [
+                        '-c:v', 'libx264',
+                        '-preset', 'ultrafast',
+                        '-tune', 'zerolatency',
+                        '-crf', '24',
+                        '-maxrate', '1800k',
+                        '-bufsize', '3600k',
+                        '-pix_fmt', 'yuv420p',
+                        '-vf', "scale='min(1280,iw)':-2",
+                        '-g', '48',
+                      ],
+                      audioArgs: ['-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '44100'],
+                    };
+
+    // Quick video codec probe so H.264 yuv420p sources remux with zero video CPU cost on auto/hd
+    const canCopyVideo = forceReencode
+      ? false
+      : await new Promise<boolean>((resolve) => {
+          const probeArgs = [
+            '-v', 'error',
+            '-probesize', '2000000',
+            '-analyzeduration', '2000000',
+            '-rw_timeout', '4000000',
+            '-select_streams', 'v:0',
+            '-show_entries', 'stream=codec_name,pix_fmt',
+            '-of', 'json',
+            sourceUrl,
+          ];
+          const probeProc = spawn('ffprobe', probeArgs, { stdio: ['ignore', 'pipe', 'ignore'] });
+          activeProc = probeProc;
+          let out = '';
+          const timer = setTimeout(() => {
+            if (!probeProc.killed) probeProc.kill('SIGKILL');
+            resolve(false);
+          }, 3000);
+          probeProc.stdout.on('data', (c: Buffer) => {
+            if (out.length < 16_384) out += c.toString('utf8');
+          });
+          probeProc.on('error', () => {
+            clearTimeout(timer);
+            resolve(false);
+          });
+          probeProc.on('close', () => {
+            clearTimeout(timer);
+            try {
+              const parsed = JSON.parse(out) as {
+                streams?: Array<{ codec_name?: string; pix_fmt?: string }>;
+              };
+              const v = parsed.streams?.[0];
+              resolve(v?.codec_name === 'h264' && v?.pix_fmt === 'yuv420p');
+            } catch {
+              resolve(false);
+            }
+          });
+        });
+
+    if (closed) return;
+
+    const runFfmpeg = (copyVideo: boolean, allowFallbackReencode: boolean) => {
+      const args = [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-rw_timeout', '20000000',
+        ...(startSec > 0.2 ? ['-ss', startSec.toFixed(2)] : []),
+        '-probesize', '2000000',
+        '-analyzeduration', '2000000',
+        '-i', sourceUrl,
+        '-map', '0:v:0',
+        '-map', '0:a:0?',
+        ...(copyVideo ? ['-c:v', 'copy'] : profileConfig.videoArgs),
+        ...profileConfig.audioArgs,
+        '-sn',
+        '-dn',
+        '-muxdelay', '0',
+        '-muxpreload', '0',
+        '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+        '-flush_packets', '1',
+        '-f', 'mp4',
+        'pipe:1',
+      ];
+
+      const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      activeProc = proc;
+      let sentBytes = false;
+      let stderrBuf = '';
+
+      proc.stderr.on('data', (chunk: Buffer) => {
+        if (stderrBuf.length < 2048) stderrBuf += chunk.toString('utf8');
+      });
+
+      proc.stdout.on('data', (chunk: Buffer) => {
+        if (closed || chunk.length === 0) return;
+        if (!sentBytes) {
+          sentBytes = true;
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Accept-Ranges', 'none');
+          res.setHeader('X-Accel-Buffering', 'no');
+          res.socket?.setNoDelay(true);
+          res.flushHeaders();
+        }
+        if (!res.writableEnded && !res.destroyed) {
+          if (!res.write(chunk)) {
+            proc.stdout.pause();
+            res.once('drain', () => {
+              if (!closed && proc.stdout && !proc.killed) proc.stdout.resume();
+            });
+          }
+        }
+      });
+
+      proc.on('error', () => {
+        if (closed) return;
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Video transcoder unavailable' });
+        } else {
+          res.destroy();
+        }
+      });
+
+      proc.on('close', () => {
+        if (closed) return;
+        if (sentBytes) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (allowFallbackReencode && copyVideo) {
+          runFfmpeg(false, false);
+          return;
+        }
+        if (!res.headersSent) {
+          res.status(422).json({
+            error: stderrBuf.includes('matches no streams')
+              ? 'No playable video stream found inside this file.'
+              : 'Unable to transcode this media stream.',
+            code: 'TRANSCODE_FAILED',
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+    };
+
+    runFfmpeg(canCopyVideo, canCopyVideo);
+  });
+
   app.delete('/api/p2p/:infoHash', (req, res) => {
     p2pEngine.removeSession(req.params.infoHash);
     res.json({ ok: true });
+  });
+
+  // --- DOWNLOADABLE WINDOWS DESKTOP APP PACKAGE (.zip) ---
+  app.get('/api/download/windows', (req, res) => {
+    const protoHeader = req.headers['x-forwarded-proto'];
+    const proto = typeof protoHeader === 'string' && protoHeader.split(',')[0].trim() === 'https'
+      ? 'https'
+      : req.protocol || 'http';
+    const hostHeader = req.headers['x-forwarded-host'] || req.headers.host;
+    const host = typeof hostHeader === 'string' ? hostHeader.split(',')[0].trim() : `127.0.0.1:${PORT}`;
+    const detectedOrigin = `${proto}://${host}`;
+    const appUrl =
+      typeof process.env.APP_URL === 'string' && process.env.APP_URL.startsWith('http')
+        ? process.env.APP_URL
+        : detectedOrigin;
+
+    try {
+      const zipBuffer = createWindowsDesktopZip(appUrl);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="TorrentWebPlayer-Windows.zip"');
+      res.setHeader('Content-Transfer-Encoding', 'binary');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Length', zipBuffer.length);
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(zipBuffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to generate Windows package',
+      });
+    }
   });
 
   // --- ONLINE SUBTITLES SEARCH & DECODER (OPENSUBTITLES REST) ---
@@ -672,6 +1061,14 @@ async function createApp() {
     const lang = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase() : 'all';
     if (!rawQuery) {
       res.json({ subtitles: [] });
+      return;
+    }
+
+    const subCacheKey = `${rawQuery.toLowerCase()}|${lang}`;
+    const cachedSubs = subtitlesCache.get(subCacheKey);
+    if (cachedSubs) {
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.json(cachedSubs);
       return;
     }
 
@@ -738,7 +1135,11 @@ async function createApp() {
       );
 
       const merged = batches.flat().sort((a, b) => b.downloadsCount - a.downloadsCount);
-      res.json({ subtitles: merged.slice(0, 24) });
+      const payload = { subtitles: merged.slice(0, 24) };
+      if (merged.length > 0) {
+        subtitlesCache.set(subCacheKey, payload);
+      }
+      res.json(payload);
     } catch {
       res.json({ subtitles: [] });
     }
@@ -806,6 +1207,14 @@ async function createApp() {
 
     if (!rawQ) {
       res.json({ tracks: [] });
+      return;
+    }
+
+    const dubCacheKey = `${rawQ.toLowerCase()}|${lang}`;
+    const cachedDub = dubbingCache.get(dubCacheKey);
+    if (cachedDub) {
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.json(cachedDub);
       return;
     }
 
@@ -959,7 +1368,11 @@ async function createApp() {
       });
 
       const merged = [...torrentTracks.slice(0, 14), ...archResults.slice(0, 8)];
-      res.json({ tracks: merged });
+      const payload = { tracks: merged };
+      if (merged.length > 0) {
+        dubbingCache.set(dubCacheKey, payload);
+      }
+      res.json(payload);
     } catch {
       res.json({ tracks: [] });
     }
@@ -1011,8 +1424,9 @@ async function createApp() {
 
     const cacheKey = `${q}|${category}|${providersParam}|${customFeedsParam}`;
     const cached = searchCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      res.json(cached.payload);
+    if (cached) {
+      res.setHeader('Cache-Control', 'private, max-age=30');
+      res.json(cached);
       return;
     }
 
@@ -1262,9 +1676,9 @@ async function createApp() {
     const combined = [...localMatches, ...interleaved].slice(0, 48);
     const responsePayload = { items: combined, remoteCount: interleaved.length };
     if (interleaved.length > 0) {
-      if (searchCache.size > 40) searchCache.clear();
-      searchCache.set(cacheKey, { expiresAt: Date.now() + 60_000, payload: responsePayload });
+      searchCache.set(cacheKey, responsePayload);
     }
+    res.setHeader('Cache-Control', 'private, max-age=30');
     res.json(responsePayload);
   });
 
@@ -1272,6 +1686,13 @@ async function createApp() {
     const archiveId = typeof req.query.archiveId === 'string' ? req.query.archiveId.trim() : '';
     if (!archiveId) {
       res.status(400).json({ error: 'Missing archiveId' });
+      return;
+    }
+
+    const cachedFiles = releaseFilesCache.get(archiveId);
+    if (cachedFiles) {
+      res.setHeader('Cache-Control', 'private, max-age=120');
+      res.json(cachedFiles);
       return;
     }
 
@@ -1336,7 +1757,12 @@ async function createApp() {
       };
       files.sort((a, b) => formatPriority(a) - formatPriority(b));
 
-      res.json({ files: files.slice(0, 80), primaryStreamUrl });
+      const payload = { files: files.slice(0, 80), primaryStreamUrl };
+      if (files.length > 0) {
+        releaseFilesCache.set(archiveId, payload);
+      }
+      res.setHeader('Cache-Control', 'private, max-age=120');
+      res.json(payload);
     } catch {
       res.status(502).json({ files: [] });
     }
@@ -1683,15 +2109,124 @@ async function createApp() {
   const isProd = process.env.NODE_ENV === 'production';
   if (isProd) {
     const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { maxAge: '7d', immutable: true, index: false }));
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
+      plugins: [
+        {
+          name: 'disable-hmr-client-ws',
+          transformIndexHtml: {
+            order: 'post',
+            handler(html: string) {
+              return html.replace(/<script\s+type="module"\s+src="\/@vite\/client"><\/script>\s*/gi, '');
+            },
+          },
+        },
+        {
+          name: 'strip-dev-inline-sourcemaps',
+          enforce: 'post',
+          transform(code: string) {
+            const smIdx = code.indexOf('\n//# sourceMappingURL=data:');
+            if (smIdx >= 0) {
+              return { code: code.slice(0, smIdx), map: null };
+            }
+            return null;
+          },
+        },
+      ],
       appType: 'spa',
+    });
+
+    // Serve Vite pre-bundled deps without multi-megabyte inline base64 source maps
+    // (saves ~5 MB on every cold dev load!)
+    const viteDepsDir = path.resolve(__dirname, 'node_modules', '.vite', 'deps');
+    const strippedDepCache = new Map<string, Buffer>();
+    app.get('/node_modules/.vite/deps/:file', (req, res, next) => {
+      const file = path.basename(req.params.file);
+      if (!file.endsWith('.js') || file.includes('..')) {
+        next();
+        return;
+      }
+      const ver = typeof req.query.v === 'string' ? req.query.v : '';
+      const cacheKey = `${file}?${ver}`;
+      let buf = strippedDepCache.get(cacheKey);
+      if (!buf) {
+        const fullPath = path.join(viteDepsDir, file);
+        if (!fs.existsSync(fullPath)) {
+          next();
+          return;
+        }
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        const smIdx = raw.indexOf('//# sourceMappingURL=');
+        buf = Buffer.from(smIdx >= 0 ? raw.slice(0, smIdx) : raw, 'utf8');
+        if (strippedDepCache.size < 64) {
+          strippedDepCache.set(cacheKey, buf);
+        }
+      }
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(buf);
+    });
+    // Provide a lightweight no-WebSocket /@vite/client shim in middlewareMode with HMR disabled
+    // so CSS style injection works normally without triggering "[vite] WebSocket closed without opened."
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== '.' && url[0] !== '/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const search = (url.match(/\\?[^#]*/) || [''])[0];
+  const hash = (url.match(/#.*$/) || [''])[0];
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + hash;
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
     });
     app.use(vite.middlewares);
   }

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, Download, Globe, Laptop, Smartphone } from 'lucide-react';
+import { Check, Copy, Download, Globe, Laptop, Loader2, Monitor, Smartphone } from 'lucide-react';
+import { downloadWindowsDesktopZip } from '../lib/windowsDesktopZip';
 import type { RustSourceFile } from '../types/torrent';
 
 const PLATFORM_TARGETS = [
@@ -51,6 +52,9 @@ export const RustEngineView: React.FC = () => {
   const [files, setFiles] = useState<RustSourceFile[]>([]);
   const [selectedPath, setSelectedPath] = useState<string>('rust-core/src/piece_scheduler.rs');
   const [copied, setCopied] = useState(false);
+  const [downloadingWin, setDownloadingWin] = useState(false);
+  const [downloadedWin, setDownloadedWin] = useState(false);
+  const [winError, setWinError] = useState<string | null>(null);
 
   useEffect(() => {
     void (async () => {
@@ -92,6 +96,21 @@ export const RustEngineView: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadWindowsPackage = async () => {
+    if (downloadingWin) return;
+    setDownloadingWin(true);
+    setWinError(null);
+    try {
+      await downloadWindowsDesktopZip();
+      setDownloadedWin(true);
+      setTimeout(() => setDownloadedWin(false), 3000);
+    } catch (err) {
+      setWinError(err instanceof Error ? err.message : 'Download failed. Please try again.');
+    } finally {
+      setDownloadingWin(false);
+    }
+  };
+
   return (
     <div className="space-y-8 pb-12">
       <div className="border-b border-white/[0.08] pb-4 flex flex-wrap items-end justify-between gap-4">
@@ -112,6 +131,65 @@ export const RustEngineView: React.FC = () => {
           </span>
         </div>
       </div>
+
+      {/* Windows Desktop App Card */}
+      <section className="rounded-xl bg-[#131823] border border-amber-500/25 p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+        <div className="space-y-2 max-w-2xl">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-lg bg-amber-500/15 text-amber-400">
+              <Monitor className="w-5 h-5" />
+            </div>
+            <h2 className="font-display text-lg font-semibold text-slate-100">
+              Windows Desktop App
+            </h2>
+          </div>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Run TorrentWebPlayer in its own standalone desktop window with keyboard shortcuts (
+            <span className="font-mono text-amber-300">Ctrl+K</span> Search,{' '}
+            <span className="font-mono text-amber-300">Ctrl+O</span> Open Magnet,{' '}
+            <span className="font-mono text-amber-300">Ctrl+1–5</span> Tabs,{' '}
+            <span className="font-mono text-amber-300">Space</span> Play/Pause).
+          </p>
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            <span className="text-slate-200 font-medium">Instant Launch:</span>{' '}
+            <span className="font-mono text-amber-300">TorrentWebPlayer.bat</span> ·{' '}
+            <span className="text-slate-200 font-medium">Desktop Shortcut:</span>{' '}
+            <span className="font-mono text-amber-300">Install-Shortcut.bat</span> ·{' '}
+            <span className="text-slate-200 font-medium">Build .EXE:</span>{' '}
+            <span className="font-mono text-amber-300">electron\Build-EXE.bat</span> (or GitHub
+            Actions <span className="font-mono text-slate-200">Build Windows EXE</span> workflow).
+          </p>
+          {winError && (
+            <p className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg px-2.5 py-1.5 inline-block">
+              {winError}
+            </p>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={downloadingWin}
+          onClick={() => void handleDownloadWindowsPackage()}
+          className="inline-flex items-center justify-center gap-2 px-5 py-3 text-xs font-semibold bg-amber-500 hover:bg-amber-400 disabled:opacity-70 text-slate-950 rounded-lg transition-colors whitespace-nowrap shrink-0"
+        >
+          {downloadingWin ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Preparing ZIP...</span>
+            </>
+          ) : downloadedWin ? (
+            <>
+              <Check className="w-4 h-4" />
+              <span>Download Started!</span>
+            </>
+          ) : (
+            <>
+              <Download className="w-4 h-4" />
+              <span>Download Windows App (.zip)</span>
+            </>
+          )}
+        </button>
+      </section>
 
       {/* Supported Systems Grid */}
       <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">

@@ -44,7 +44,9 @@ const CATEGORY_LABEL: Record<MediaCategory, string> = {
   archive: 'Archive',
 };
 
-export const DiscoverView: React.FC<DiscoverViewProps> = ({
+const prefetchedArchiveIds = new Set<string>();
+
+export const DiscoverView: React.FC<DiscoverViewProps> = React.memo(({
   releases,
   loading,
   searchQuery,
@@ -69,6 +71,15 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
 
   const markImageFailed = (id: string) => {
     setFailedImages((prev) => ({ ...prev, [id]: true }));
+  };
+
+  const prefetchRelease = (item: MediaRelease) => {
+    if (isTunnelBlocked || !item.archiveIdentifier) return;
+    if (prefetchedArchiveIds.has(item.archiveIdentifier)) return;
+    prefetchedArchiveIds.add(item.archiveIdentifier);
+    void fetch(`/api/release-files?archiveId=${encodeURIComponent(item.archiveIdentifier)}`).catch(
+      () => undefined,
+    );
   };
 
   const handleDownloadTorrent = async (release: MediaRelease) => {
@@ -253,6 +264,8 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                 <img
                   src={featured.coverImage}
                   alt={featured.title}
+                  decoding="async"
+                  fetchPriority="high"
                   referrerPolicy="no-referrer"
                   onError={() => markImageFailed(featured.id)}
                   className="w-full h-full object-cover lg:absolute lg:inset-0"
@@ -374,6 +387,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
               return (
                 <article
                   key={item.id}
+                  onMouseEnter={() => prefetchRelease(item)}
                   className="group rounded-xl bg-[#131823] border border-white/[0.08] hover:border-white/[0.16] transition-colors overflow-hidden flex flex-col"
                 >
                   <div className="relative aspect-video bg-[#0F131C] overflow-hidden">
@@ -381,6 +395,8 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                       <img
                         src={item.coverImage}
                         alt={item.title}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         onError={() => markImageFailed(item.id)}
                         className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
@@ -457,4 +473,4 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
       </section>
     </div>
   );
-};
+});
